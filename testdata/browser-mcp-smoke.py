@@ -4,7 +4,12 @@
 Runs inside the guest as the agent, standard library only (use `python3 -I`).
 Speaks newline-delimited JSON-RPC (the MCP stdio transport) to the launcher.
 
-    browser-mcp-smoke.py URL [--expect-text TEXT] [--expect-error]
+    browser-mcp-smoke.py URL [--expect-text TEXT] [--click NAME --expect-after-click TEXT]
+                         [--expect-error]
+
+--click presses the button named NAME (found by its ref in the snapshot) and
+then requires TEXT in a fresh snapshot. --expect-error requires the navigation
+to fail with a Chromium network error (net::ERR_...).
 
 Exits 0 when every expectation holds; otherwise prints the reason and exits 1.
 """
@@ -12,6 +17,7 @@ Exits 0 when every expectation holds; otherwise prints the reason and exits 1.
 import argparse
 import json
 import os
+import re
 import select
 import subprocess
 import sys
@@ -116,13 +122,13 @@ def run(args):
         c.notify("notifications/initialized")
 
         names = {t["name"] for t in c.call("tools/list")["tools"]}
-        for need in ("browser_navigate", "browser_take_screenshot", "browser_snapshot"):
+        for need in ("browser_navigate", "browser_take_screenshot", "browser_snapshot", "browser_click"):
             if need not in names:
                 raise Failure("tool %s missing (have: %s)" % (need, sorted(names)))
 
         nav = c.call("tools/call", {"name": "browser_navigate", "arguments": {"url": args.url}})
         if args.expect_error:
-            if nav.get("isError") or "error" in text_of(nav).lower():
+            if "net::ERR_" in text_of(nav):
                 return
             raise Failure("expected an error navigating to %s, got: %s" % (args.url, text_of(nav)[:300]))
         if nav.get("isError"):
@@ -132,6 +138,25 @@ def run(args):
         text = text_of(snap)
         if args.expect_text and args.expect_text not in text:
             raise Failure("snapshot lacks %r: %s" % (args.expect_text, text[:500]))
+
+        if args.click:
+            m = re.search(r'button "%s"[^\n]*\[ref=([^\]]+)\]' % re.escape(args.click), text)
+            if not m:
+                raise Failure("no button %r in the snapshot: %s" % (args.click, text[:500]))
+            click = c.call(
+                "tools/call",
+                {
+                    "name": "browser_click",
+                    "arguments": {"element": "%s button" % args.click, "target": m.group(1)},
+                },
+            )
+            if click.get("isError"):
+                raise Failure("clicking %r failed: %s" % (args.click, text_of(click)[:300]))
+            after = text_of(c.call("tools/call", {"name": "browser_snapshot", "arguments": {}}))
+            if args.expect_after_click not in after:
+                raise Failure(
+                    "after the click the snapshot lacks %r: %s" % (args.expect_after_click, after[:500])
+                )
 
         shot = c.call("tools/call", {"name": "browser_take_screenshot", "arguments": {}})
         if not any(
@@ -146,8 +171,12 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("url")
     p.add_argument("--expect-text")
+    p.add_argument("--click")
+    p.add_argument("--expect-after-click")
     p.add_argument("--expect-error", action="store_true")
     args = p.parse_args()
+    if bool(args.click) != bool(args.expect_after_click):
+        p.error("--click and --expect-after-click go together")
     try:
         run(args)
     except Failure as e:
