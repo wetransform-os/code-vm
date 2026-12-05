@@ -37,13 +37,21 @@ func LimaTemplate() (string, error) {
 // each boot, and `code-vm config apply` re-delivers it to a running VM.
 const ConfigRoot = "/usr/local/share/sandbox-config"
 
+// BrowserMCPLauncher is where the browser MCP launcher lives in the guest.
+// The launcher script, opencode.json and the Claude Code registration all
+// mention this path as a literal; this constant is the source of truth.
+const BrowserMCPLauncher = "/usr/local/bin/sandbox-browser-mcp"
+
 // guestPath maps an embedded path to its install location and permissions.
 // An empty path means the file is not delivered to the guest.
 func guestPath(p string) (string, string) {
 	rel, ok := trimPrefix(p, "files/scripts/")
 	if ok {
-		if rel == "sandbox-exec" {
+		switch rel {
+		case "sandbox-exec":
 			return "/usr/local/bin/sandbox-exec", "0755"
+		case "sandbox-browser-mcp":
+			return BrowserMCPLauncher, "0755"
 		}
 		return "/usr/local/lib/sandbox/" + rel, "0755"
 	}
@@ -52,6 +60,9 @@ func guestPath(p string) (string, string) {
 	}
 	if rel, ok := trimPrefix(p, "files/config/"); ok {
 		return ConfigRoot + "/" + rel, "0444"
+	}
+	if rel, ok := trimPrefix(p, "files/opencode/"); ok {
+		return "/etc/opencode/" + rel, "0644"
 	}
 	if rel, ok := trimPrefix(p, "files/cloud-init/"); ok {
 		return "/etc/cloud/cloud.cfg.d/" + rel, "0644"

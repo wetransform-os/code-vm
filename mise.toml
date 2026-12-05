@@ -23,7 +23,7 @@ run = "bash test-vm-sandbox.sh"
 description = "Lint Go and shell sources"
 run = [
   "golangci-lint run",
-  "shellcheck internal/guest/files/scripts/*.sh internal/guest/files/scripts/sandbox-exec scripts/*.sh test-vm-sandbox.sh",
+  "shellcheck internal/guest/files/scripts/*.sh internal/guest/files/scripts/sandbox-exec internal/guest/files/scripts/sandbox-browser-mcp scripts/*.sh test-vm-sandbox.sh",
 ]
 
 [tasks."fmt-check"]

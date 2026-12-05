@@ -1,6 +1,7 @@
 package guest
 
 import (
+	"encoding/json"
 	"sort"
 	"strings"
 	"testing"
@@ -117,6 +118,11 @@ func TestConfigFilesSelectsOnlyTheCanonicalConfigTree(t *testing.T) {
 	if !found {
 		t.Errorf("settings.json missing from %v", files)
 	}
+	for _, f := range files {
+		if f.Path == BrowserMCPLauncher || f.Path == "/etc/opencode/opencode.json" {
+			t.Errorf("%s must not be part of the config tree", f.Path)
+		}
+	}
 }
 
 // Lima hands cloud-init a fresh instance-id on every boot, so with its
@@ -179,5 +185,86 @@ func TestInodeCacheTrimIsDelivered(t *testing.T) {
 	if timer, ok := byPath["/etc/systemd/system/sandbox-inode-cache.timer"]; ok &&
 		!strings.Contains(timer.Content, "OnUnitActiveSec=") {
 		t.Error("sandbox-inode-cache.timer is not a recurring timer")
+	}
+}
+
+func dataFileByPath(t *testing.T, p string) DataFile {
+	t.Helper()
+	files, err := DataFiles()
+	if err != nil {
+		t.Fatalf("DataFiles: %v", err)
+	}
+	for _, f := range files {
+		if f.Path == p {
+			return f
+		}
+	}
+	t.Fatalf("missing guest path %s", p)
+	return DataFile{}
+}
+
+// The launcher pins every flag, including the mandatory egress proxy, and the
+// agent cannot edit it (root-owned, 0755).
+func TestBrowserMCPLauncherIsDelivered(t *testing.T) {
+	f := dataFileByPath(t, BrowserMCPLauncher)
+	if f.Permissions != "0755" {
+		t.Errorf("permissions = %s, want 0755", f.Permissions)
+	}
+	for _, want := range []string{
+		// Resolved once, so a version swap mid-session cannot mix two installs.
+		"ROOT=$(readlink -f /opt/playwright-mcp)",
+		`PLAYWRIGHT_BROWSERS_PATH="$ROOT/browsers"`,
+		`NODE="$ROOT/node/bin/node"`,
+		`OUTPUT_DIR="${HOME:?}/.cache/sandbox-browser-mcp"`,
+		"--isolated",
+		"--headless",
+		"--no-sandbox",
+		`--output-dir "$OUTPUT_DIR"`,
+		"--browser chromium",
+		"--proxy-server 'http://localhost:3128'",
+		"--proxy-bypass 'localhost,*.localhost,127.0.0.0/8,[::1]'",
+		"journalctl -u sandbox-browser-install",
+		// A failed install is told apart from one still running, and the
+		// message names the commands the user runs on the host.
+		"systemctl is-failed --quiet sandbox-browser-install",
+		"code-vm admin -- sudo journalctl -u sandbox-browser-install",
+		"code-vm admin -- sudo systemctl reset-failed sandbox-browser-install",
+		"code-vm admin -- sudo systemctl restart sandbox-browser-install",
+		// Old logs and snapshots are pruned on launch.
+		"-mtime +7",
+	} {
+		if !strings.Contains(f.Content, want) {
+			t.Errorf("launcher is missing %q", want)
+		}
+	}
+	if strings.Contains(f.Content, `"$@"`) {
+		t.Error(`launcher must not forward caller arguments ("$@")`)
+	}
+}
+
+func TestOpenCodeSystemConfigRegistersBrowser(t *testing.T) {
+	f := dataFileByPath(t, "/etc/opencode/opencode.json")
+	if f.Permissions != "0644" {
+		t.Errorf("permissions = %s, want 0644", f.Permissions)
+	}
+	var cfg struct {
+		MCP map[string]struct {
+			Type    string   `json:"type"`
+			Command []string `json:"command"`
+			Enabled bool     `json:"enabled"`
+		} `json:"mcp"`
+	}
+	if err := json.Unmarshal([]byte(f.Content), &cfg); err != nil {
+		t.Fatalf("opencode.json is not valid JSON: %v", err)
+	}
+	b, ok := cfg.MCP["browser"]
+	if !ok {
+		t.Fatal("mcp.browser is missing")
+	}
+	if len(b.Command) == 0 || b.Command[0] != BrowserMCPLauncher {
+		t.Errorf("command = %v, want [%s]", b.Command, BrowserMCPLauncher)
+	}
+	if b.Type != "local" || !b.Enabled {
+		t.Errorf("type = %q enabled = %v, want local/true", b.Type, b.Enabled)
 	}
 }
