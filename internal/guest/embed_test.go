@@ -34,6 +34,11 @@ func TestDataFilesMapsGuestPaths(t *testing.T) {
 		{"/etc/systemd/system/sandbox-egress-early.service", "0644"},
 		{"/usr/local/lib/sandbox/early-egress.sh", "0755"},
 		{"/usr/local/lib/sandbox/agent-login-gate.sh", "0755"},
+		{"/usr/local/lib/sandbox/install-browser-mcp.sh", "0755"},
+		{"/usr/local/lib/sandbox/fetch-browser-mcp.sh", "0755"},
+		{"/etc/systemd/system/sandbox-browser-install.service", "0644"},
+		{BrowserMCPPackageDir + "/package.json", "0644"},
+		{BrowserMCPPackageDir + "/package-lock.json", "0644"},
 		{"/usr/local/share/sandbox-config/.claude/settings.json", "0444"},
 	} {
 		f, ok := byPath[want.path]
@@ -266,5 +271,41 @@ func TestOpenCodeSystemConfigRegistersBrowser(t *testing.T) {
 	}
 	if b.Type != "local" || !b.Enabled {
 		t.Errorf("type = %q enabled = %v, want local/true", b.Type, b.Enabled)
+	}
+}
+
+// The package and every transitive dependency are pinned by a lockfile that
+// ships with code-vm, so nothing moves between releases.
+func TestBrowserMCPLockfilePinsThePackage(t *testing.T) {
+	var pkg struct {
+		Dependencies map[string]string `json:"dependencies"`
+	}
+	if err := json.Unmarshal([]byte(dataFileByPath(t, BrowserMCPPackageDir+"/package.json").Content), &pkg); err != nil {
+		t.Fatalf("package.json is not valid JSON: %v", err)
+	}
+	want := pkg.Dependencies["@playwright/mcp"]
+	if want == "" || strings.ContainsAny(want, "^~<>=* ") {
+		t.Fatalf("@playwright/mcp must be an exact version, got %q", want)
+	}
+	var lock struct {
+		LockfileVersion int `json:"lockfileVersion"`
+		Packages        map[string]struct {
+			Version   string `json:"version"`
+			Integrity string `json:"integrity"`
+		} `json:"packages"`
+	}
+	if err := json.Unmarshal([]byte(dataFileByPath(t, BrowserMCPPackageDir+"/package-lock.json").Content), &lock); err != nil {
+		t.Fatalf("package-lock.json is not valid JSON: %v", err)
+	}
+	if lock.LockfileVersion < 2 {
+		t.Errorf("lockfileVersion = %d, want >= 2 (npm ci reads .packages)", lock.LockfileVersion)
+	}
+	if got := lock.Packages["node_modules/@playwright/mcp"].Version; got != want {
+		t.Errorf("lockfile has @playwright/mcp %q, package.json pins %q", got, want)
+	}
+	for name, p := range lock.Packages {
+		if name != "" && p.Integrity == "" {
+			t.Errorf("lockfile entry %s has no integrity hash", name)
+		}
 	}
 }

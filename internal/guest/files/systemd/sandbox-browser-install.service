@@ -1,0 +1,34 @@
+[Unit]
+Description=code-vm install of the browser tool (Playwright MCP, Node, Chromium)
+# Started by sandbox-boot.sh with --no-block once the boot sequence is
+# complete, never pulled in by a target: the download must not delay
+# `code-vm start`, and it needs the firewall (the fetch goes through Squid).
+# A failure leaves the previous install active; see install-browser-mcp.sh.
+After=sandbox-boot.service
+ConditionPathExists=/run/sandbox-boot-complete
+# A failed attempt is retried (Restart= below), so a network that comes back
+# heals the install without a VM restart: up to 6 retries five minutes apart
+# (the burst counts the first start too, hence 7), about half an hour of
+# quick failures, after which the unit stays failed. A manual
+# `systemctl restart` still ran then on systemd 259; the launcher and README
+# still say to `reset-failed` first, which no systemd refuses. Attempts that
+# hit the time limit are spaced too far apart to exhaust the burst, so a slow
+# link keeps retrying.
+StartLimitIntervalSec=7200
+StartLimitBurst=7
+
+[Service]
+Type=oneshot
+# Keeps the unit, and the record of its run, loaded once it has finished:
+# an inactive static unit is garbage-collected, and `systemctl show` then
+# reports a fresh one that never ran. It also means a retry after a
+# successful run needs `systemctl restart`, not `start`.
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/sandbox/install-browser-mcp.sh
+# Node, the npm packages and Chromium are about 200 MB: 30 minutes is enough
+# down to roughly 1 Mbit/s.
+TimeoutStartSec=1800
+Restart=on-failure
+RestartSec=300
+StandardOutput=journal
+StandardError=journal

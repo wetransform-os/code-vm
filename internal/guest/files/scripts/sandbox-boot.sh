@@ -89,4 +89,11 @@ fi
 : > "$DONE_MARKER"
 chmod 0444 "$DONE_MARKER"
 
+# The browser tool installs in the background, through the proxy, as its own
+# unprivileged user (see install-browser-mcp.sh). --no-block is load-bearing:
+# the unit is After=sandbox-boot.service, so a blocking start from inside this
+# service would deadlock. A failure to queue it is a warning; the boot is done.
+systemctl start --no-block sandbox-browser-install.service ||
+    echo "[boot] WARNING: could not start the browser install"
+
 echo "[boot] Sandbox boot sequence complete"

@@ -115,8 +115,49 @@ grep -q "^${AGENT_USER}:" /etc/subgid || echo "${AGENT_USER}:100000:65536" >> /e
 # rootless dockerd survives between code-vm invocations.
 loginctl enable-linger "$AGENT_USER"
 
+# ── Browser fetch user ───────────────────────────────────────────────────────
+# install-browser-mcp.sh downloads (and runs, as npm and Playwright's CLI do)
+# third-party code as this user, never as root. Like every uid but root,
+# _apt and proxy, the firewall confines it to Squid. The fetch runs with HOME
+# in its per-run staging directory; the account's home is root's, empty and
+# not writable by the user, so nothing the downloaded code writes there can
+# reach a later install.
+if ! id -u sandbox-browser > /dev/null 2>&1; then
+    useradd --system --home-dir /var/lib/sandbox-browser --no-create-home \
+        --shell /usr/sbin/nologin sandbox-browser
+    log "Created sandbox-browser"
+fi
+# Re-asserted on every boot, like the agent's.
+deluser sandbox-browser sudo > /dev/null 2>&1 || true
+install -d -o root -g root -m 0755 /var/lib/sandbox-browser
+# Nothing the fetch runs may outlive it: no cron or at jobs, and no password
+# login (usermod -L). setpriv, which the installer drops privileges with,
+# goes through no PAM and is unaffected. No account expiry is set: the deny
+# files already cover cron and at.
+for f in /etc/cron.deny /etc/at.deny; do
+    grep -qx sandbox-browser "$f" 2> /dev/null || echo sandbox-browser >> "$f"
+done
+usermod -L sandbox-browser
+
 # ── Packages ─────────────────────────────────────────────────────────────────
 NEEDED=(uidmap dbus-user-session iptables squid util-linux git jq curl ca-certificates)
+# Shared libraries of the browser tool's Chromium (installed in the background
+# after boot, see install-browser-mcp.sh). Root never runs Playwright's own
+# `install-deps`, so the list is taken from its table instead: the "chromium"
+# entry for ubuntu26.04-x64 (arm64 is identical) in playwright-core
+# 1.66.0-alpha-2026-11-18, lib/coreBundle.js (nativeDeps). All of them, not
+# just what ldd shows: some are loaded at runtime (NSS modules, for example).
+# Revisit when the Playwright MCP pin moves to a new playwright-core.
+NEEDED+=(
+    libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64
+    libcairo2 libcups2t64 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64
+    libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1
+    libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2
+)
+# Fonts for legible screenshots: Latin, emoji and a broad fallback. No CJK.
+NEEDED+=(fonts-liberation fonts-noto-color-emoji fonts-freefont-ttf)
+# No nodejs or npm here, ever: the browser tool brings its own private Node,
+# and a system Node would put one on the agent's PATH.
 MISSING=()
 for p in "${NEEDED[@]}"; do
     dpkg -s "$p" > /dev/null 2>&1 || MISSING+=("$p")

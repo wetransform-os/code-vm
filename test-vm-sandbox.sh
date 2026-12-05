@@ -469,6 +469,95 @@ adm bash -c 'rm -f /home/'"$AGENT_USER"'/.local/bin/curl /tmp/canary-rc /tmp/can
     sed -i "/canary-rc/d" /home/'"$AGENT_USER"'/.profile' > /dev/null 2>&1
 
 echo ""
+echo "── Browser verification ──────────────────────────────────────────"
+
+# Wait for the background install (first boot downloads ~150 MB). The unit
+# must actually have run: Result=success is also systemd's default for a
+# unit that never started, or was skipped by its condition. A unit that does
+# not exist at all is not worth waiting for.
+for _ in $(seq 180); do
+    [ "$(adm systemctl show -p LoadState --value sandbox-browser-install.service)" = loaded ] || break
+    [ "$(adm systemctl show -p ExecMainExitTimestampMonotonic --value sandbox-browser-install.service)" -gt 0 ] 2> /dev/null && break
+    sleep 5
+done
+assert_ok "the browser install unit ran and succeeded" bash -c \
+    "[ \"\$(limactl shell $INSTANCE systemctl show -p ConditionResult,Result --value sandbox-browser-install.service | tr '\n' ' ')\" = 'yes success ' ]"
+# start did not wait. A blocking `systemctl start` from inside sandbox-boot.sh
+# would deadlock (the unit is After=sandbox-boot.service), so the install can
+# only have started once the boot sequence was already active.
+assert_ok "start does not wait for the browser install" bash -c \
+    "boot=\$(limactl shell $INSTANCE systemctl show -p ActiveEnterTimestampMonotonic --value sandbox-boot.service) && \
+     inst=\$(limactl shell $INSTANCE systemctl show -p ExecMainStartTimestampMonotonic --value sandbox-browser-install.service) && \
+     [ \"\$boot\" -gt 0 ] && [ \"\$inst\" -gt 0 ] && [ \"\$boot\" -le \"\$inst\" ]"
+# Found by name, not by layout. `--browser chromium` runs the full Chrome for
+# Testing build, so that is the only executable installed.
+BROWSER_BIN=$(adm find -L /opt/playwright-mcp/browsers -type f -name chrome 2> /dev/null | head -1)
+assert_ok "the browser is installed" test -n "$BROWSER_BIN"
+assert_ok "the browser lacks no shared library" bash -c \
+    "[ -n '$BROWSER_BIN' ] && out=\$(limactl shell $INSTANCE sudo ldd '$BROWSER_BIN') && ! grep -q 'not found' <<< \"\$out\""
+assert_ok "the agent can run the private Node" agent /opt/playwright-mcp/node/bin/node --version
+assert_ok "the agent can execute the browser" agent test -x "$BROWSER_BIN"
+assert_fails "Node is not on the agent's PATH" agent sh -c 'command -v npm || command -v node'
+assert_fails "the agent cannot write the browser install" agent test -w /opt/playwright-mcp/
+assert_fails "the agent cannot write the launcher" agent test -w /usr/local/bin/sandbox-browser-mcp
+assert_ok "the install is root-owned, not group- or world-writable, and has no set-id bit" bash -c \
+    "limactl shell $INSTANCE sudo test -d /opt/playwright-mcp/ && \
+     [ -z \"\$(limactl shell $INSTANCE sudo find -L /opt/playwright-mcp \\( ! -user root -o ! -group root -o -perm /022 -o -perm /6000 \\) -print -quit)\" ]"
+# Downloaded code never runs as root: the fetch user is confined to Squid.
+assert_ok "the fetch user exists" adm id -u sandbox-browser
+assert_fails "the fetch user has no direct egress" \
+    adm setpriv --reuid sandbox-browser --regid sandbox-browser --clear-groups curl -fsS --noproxy '*' --max-time 10 -o /dev/null https://registry.npmjs.org/
+assert_ok "the installed version matches the pins" bash -c \
+    "[ \"\$(limactl shell $INSTANCE sudo cat /opt/playwright-mcp/.version)\" = \"\$(sed -n 's/^PLAYWRIGHT_MCP_VERSION=//p' internal/guest/files/scripts/install-browser-mcp.sh) node\$(sed -n 's/^NODE_VERSION=//p' internal/guest/files/scripts/install-browser-mcp.sh)\" ]"
+# A failing install leaves the working one in place, and a bad MCP pin fails
+# before anything is downloaded.
+assert_fails "an install of a nonexistent version fails" \
+    adm env BROWSER_MCP_VERSION=0.0.0-does-not-exist /usr/local/lib/sandbox/install-browser-mcp.sh
+assert_ok "a failed install keeps the previous install" bash -c \
+    "limactl shell $INSTANCE sudo cat /opt/playwright-mcp/.version | grep -qv '^0.0.0-does-not-exist' && limactl shell $INSTANCE sudo test -x '$BROWSER_BIN'"
+assert_fails "a failed install leaves no staging directory" adm sh -c 'ls -d /var/lib/sandbox-browser-fetch/stage.* /opt/playwright-mcp-*.new.* 2>/dev/null | grep -q .'
+assert_ok "only the active version directory remains" bash -c \
+    "[ \"\$(limactl shell $INSTANCE sh -c 'ls -d /opt/playwright-mcp-*' | wc -l)\" = 1 ]"
+# Concurrent runs serialize (the second waits on the lock and then finds the
+# pins already installed). Both must succeed.
+# shellcheck disable=SC2016 # expanded by the guest shell
+assert_ok "two concurrent installer runs both succeed" \
+    adm sh -c '/usr/local/lib/sandbox/install-browser-mcp.sh & a=$!; /usr/local/lib/sandbox/install-browser-mcp.sh & b=$!; wait $a && wait $b'
+# Root copies what the fetch user wrote, so a malicious fetch must not be able
+# to point root anywhere else. Root-run steps take no test hook: the real
+# fetch script is swapped for a hostile stand-in (the stub below) for one run
+# and then restored. The stub records what it managed to do.
+assert_ok "hard links to other users' files are refused (fs.protected_hardlinks)" \
+    bash -c "[ \"\$(limactl shell $INSTANCE cat /proc/sys/fs/protected_hardlinks)\" = 1 ]"
+FETCH_SCRIPT=/usr/local/lib/sandbox/fetch-browser-mcp.sh
+adm cp -p "$FETCH_SCRIPT" /root/fetch-browser-mcp.suite-aside > /dev/null 2>&1
+adm rm -f /tmp/browser-fetch-probe > /dev/null 2>&1
+# shellcheck disable=SC2016 # expanded by the stub, guest-side
+printf '%s\n' '#!/bin/sh' \
+    'p=/tmp/browser-fetch-probe; echo ran > "$p"' \
+    '[ -e /proc/self/fd/9 ] && echo fd9 >> "$p"' \
+    'mv "$1/out" "$1/out.old" 2> /dev/null; ln -sT /etc "$1/out" 2> /dev/null && echo out-replaced >> "$p"' \
+    'mv "$1" "$1.moved" 2> /dev/null && echo stage-moved >> "$p"' \
+    'exit 0' |
+    adm sh -c "cat > $FETCH_SCRIPT && chmod 0755 $FETCH_SCRIPT" > /dev/null 2>&1
+assert_fails "an install from a hostile fetch fails" \
+    adm env BROWSER_MCP_VERSION=0.0.85 /usr/local/lib/sandbox/install-browser-mcp.sh
+adm mv /root/fetch-browser-mcp.suite-aside "$FETCH_SCRIPT" > /dev/null 2>&1
+PROBE=$(adm cat /tmp/browser-fetch-probe 2> /dev/null)
+assert_ok "the hostile fetch ran as the fetch user" bash -c "grep -qx ran <<< '$PROBE'"
+assert_fails "the fetch user cannot replace its output directory" bash -c "grep -qx out-replaced <<< '$PROBE'"
+assert_fails "the fetch user cannot move the staging directory" bash -c "grep -qx stage-moved <<< '$PROBE'"
+assert_fails "the fetch child does not inherit the install lock's fd" bash -c "grep -qx fd9 <<< '$PROBE'"
+assert_ok "a hostile fetch publishes nothing" bash -c \
+    "[ -z \"\$(limactl shell $INSTANCE sh -c 'ls -d /opt/playwright-mcp-0.0.85-* /opt/playwright-mcp-*.new.* 2> /dev/null')\" ] && \
+     limactl shell $INSTANCE sudo cat /opt/playwright-mcp/.version | grep -qv '^0.0.85 '"
+# Before the install exists, the launcher says why.
+adm mv /opt/playwright-mcp /opt/playwright-mcp.suite-aside > /dev/null 2>&1
+assert_ok "the launcher explains a missing install" bash -c \
+    "${CODE_VM_STR} -- /usr/local/bin/sandbox-browser-mcp < /dev/null 2>&1 | grep -q 'journalctl -u sandbox-browser-install'"
+adm mv /opt/playwright-mcp.suite-aside /opt/playwright-mcp > /dev/null 2>&1
+
+echo ""
 echo "── Docker networking ─────────────────────────────────────────────"
 
 assert_ok "docker build works" \
