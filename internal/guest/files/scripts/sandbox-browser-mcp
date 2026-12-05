@@ -1,0 +1,61 @@
+#!/bin/sh
+###############################################################################
+# sandbox-browser-mcp — launch the Playwright MCP server for coding agents
+#
+# Registered as the "browser" MCP server for Claude Code and OpenCode. The path
+# of this file is defined by BrowserMCPLauncher in internal/guest/embed.go
+# (source of truth); keep it in sync with the mentions elsewhere.
+#
+# Every flag is fixed and quoted here on purpose, and caller arguments are
+# never forwarded:
+#   - the egress proxy is mandatory, so the browser can only reach what the
+#     sandbox firewall policy allows; loopback is bypassed so local dev
+#     servers stay reachable (Playwright adds <-loopback> to the bypass list
+#     unless a loopback host is listed, so the list below is needed in full);
+#   - --no-sandbox is needed because Chromium's own sandbox cannot create user
+#     namespaces in the VM; the VM itself is the isolation boundary;
+#   - --isolated keeps the browser profile in memory;
+#   - --output-dir keeps the server's console logs, page snapshots and
+#     screenshots out of the agent's working directory, which is the user's
+#     project workspace.
+# The file is root-owned (0755) and the agent cannot edit it.
+###############################################################################
+
+# Resolved once: an upgrade swaps the /opt/playwright-mcp symlink while
+# sessions run, and node, the package and the browsers must all come from the
+# same install. The installer keeps the previous version for running sessions.
+ROOT=$(readlink -f /opt/playwright-mcp) || ROOT=
+NODE="$ROOT/node/bin/node"
+ENTRY="$ROOT/node_modules/@playwright/mcp/cli.js"
+
+if [ -z "$ROOT" ] || [ ! -x "$NODE" ] || [ ! -f "$ENTRY" ]; then
+	if systemctl is-failed --quiet sandbox-browser-install 2>/dev/null; then
+		echo "code-vm: the browser tool's install failed. Ask the user to run \`code-vm admin -- sudo journalctl -u sandbox-browser-install\` on the host to see why, then to restart the VM or run \`code-vm admin -- sudo systemctl reset-failed sandbox-browser-install\` followed by \`code-vm admin -- sudo systemctl restart sandbox-browser-install\`." >&2
+	elif [ "$(systemctl show -p SubState --value sandbox-browser-install 2>/dev/null)" = auto-restart ]; then
+		echo "code-vm: the browser tool's install failed and retries automatically in a few minutes. Ask the user to run \`code-vm admin -- sudo journalctl -u sandbox-browser-install\` on the host to see why." >&2
+	else
+		echo "code-vm: the browser tool is not installed yet (it installs in the background after boot; this takes a minute or two). Try again shortly. The user can follow it with \`code-vm admin -- sudo journalctl -u sandbox-browser-install\` on the host." >&2
+	fi
+	exit 1
+fi
+
+OUTPUT_DIR="${HOME:?}/.cache/sandbox-browser-mcp"
+if ! mkdir -p "$OUTPUT_DIR"; then
+	echo "code-vm: cannot create $OUTPUT_DIR for the browser tool's output" >&2
+	exit 1
+fi
+# Console logs, snapshots and screenshots pile up across sessions. Best
+# effort: pruning never fails the launch.
+find "$OUTPUT_DIR" -mindepth 1 -type f -mtime +7 -delete 2>/dev/null || true
+
+PLAYWRIGHT_BROWSERS_PATH="$ROOT/browsers"
+export PLAYWRIGHT_BROWSERS_PATH
+
+exec "$NODE" "$ENTRY" \
+	--browser chromium \
+	--headless \
+	--isolated \
+	--no-sandbox \
+	--output-dir "$OUTPUT_DIR" \
+	--proxy-server 'http://localhost:3128' \
+	--proxy-bypass 'localhost,*.localhost,127.0.0.0/8,[::1]'
