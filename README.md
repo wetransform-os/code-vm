@@ -591,6 +591,27 @@ Notes:
   either restart the VM or run `code-vm profile apply` — code-vm
   re-resolves and re-pushes every time, never caching an old value.
 
+## Verifying UI in a browser
+
+Agents in every sandbox have a `browser` MCP tool: headless Chromium driven by
+[Playwright MCP](https://github.com/microsoft/playwright-mcp), registered for
+both Claude Code and OpenCode. An agent can open a page, read its accessibility
+snapshot and take a screenshot to check what it built.
+
+- **First boot.** The browser installs in the background, a minute or two after
+  `code-vm start` returns. Until it finishes, the tool says so and points at
+  `journalctl -u sandbox-browser-install`. The download runs as an unprivileged
+  user through the proxy.
+- **What it can reach.** Localhost dev servers, including `*.localhost` names
+  and `[::1]`, are reached directly. Everything else goes through the proxy and
+  follows the allowlist (`code-vm allow`).
+- **Versions.** They are pinned in `install-browser-mcp.sh` and bumped by
+  Renovate. A bump installs in the background on the VM's next restart.
+- **Claude Code registration.** It lives in `~/.claude.json` and is restored on
+  each boot and on `config apply`, so your own MCP servers keep working. When
+  the entry is already present, the file is not touched. Restart running Claude
+  sessions after a `config apply` that restored the entry.
+
 ## Security model
 
 The perimeter is the VM boundary. Inside it, the agent is separated from guest
