@@ -17,6 +17,11 @@ import (
 // config take effect without a reboot.
 const LockSettingsScript = "/usr/local/lib/sandbox/lock-settings.sh"
 
+// RegisterBrowserMCPScript is the helper lock-settings.sh runs as the agent
+// to register the browser MCP server. `config apply` runs it through
+// lock-settings.sh, so it is verified alongside it.
+const RegisterBrowserMCPScript = "/usr/local/lib/sandbox/register-browser-mcp.sh"
+
 // verifyGuestScript checks that the guest's copy of script matches what this
 // binary ships. Scripts only reach a guest through Lima's provisioning at
 // boot, so a guest booted by an older binary still runs the older script —
@@ -125,7 +130,8 @@ func cleanupStagingTree(d Deps, dir string) {
 // plus the boot sequence do on every start. lockScript is this binary's
 // lock-settings.sh; the guest's copy must match it before anything is
 // touched, since that script, not the files, is what runs against the live
-// agent.
+// agent. helpers are the scripts lock-settings.sh runs in turn, verified the
+// same way.
 //
 // Only clean paths under guest.ConfigRoot are accepted: the tree is replaced
 // wholesale (a file dropped from the binary must not survive and get
@@ -136,14 +142,16 @@ func cleanupStagingTree(d Deps, dir string) {
 // good tree in place rather than an empty one that the lock step would then
 // faithfully apply. Content travels through the admin staging path so the
 // agent never gets a window to tamper with what root is about to lock.
-func PushConfig(ctx context.Context, d Deps, files []guest.DataFile, lockScript guest.DataFile) error {
+func PushConfig(ctx context.Context, d Deps, files []guest.DataFile, lockScript guest.DataFile, helpers ...guest.DataFile) error {
 	for _, f := range files {
 		if path.Clean(f.Path) != f.Path || !strings.HasPrefix(f.Path, guest.ConfigRoot+"/") {
 			return fmt.Errorf("refusing to push %s: not a clean path inside the config tree %s", f.Path, guest.ConfigRoot)
 		}
 	}
-	if err := verifyGuestScript(ctx, d, lockScript); err != nil {
-		return err
+	for _, s := range append([]guest.DataFile{lockScript}, helpers...) {
+		if err := verifyGuestScript(ctx, d, s); err != nil {
+			return err
+		}
 	}
 	if err := RequireBootComplete(ctx, d); err != nil {
 		return err
