@@ -1,0 +1,8 @@
+{
+  "name": "sandbox-browser-mcp",
+  "private": true,
+  "description": "The browser tool's pinned Playwright MCP server; installed with `npm ci` by fetch-browser-mcp.sh in the guest.",
+  "dependencies": {
+    "@playwright/mcp": "0.0.86"
+  }
+}

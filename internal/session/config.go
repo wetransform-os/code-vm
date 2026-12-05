@@ -79,10 +79,11 @@ func randomSuffix(n int) (string, error) {
 // a reboot.
 const configSwapLock = "/run/lock/sandbox-config.lock"
 
-// bootCompleteMarker is sandbox-boot.sh's final act and what the Lima
-// readiness probe waits for. Lima reports Running as soon as ssh answers,
-// well before that; an apply must not run against a guest whose boot is
-// still provisioning the very tree it would replace.
+// bootCompleteMarker marks the end of sandbox-boot.sh's sequence and is what
+// the Lima readiness probe waits for. Lima reports Running as soon as ssh
+// answers, well before that; an apply must not run against a guest whose
+// boot is still provisioning the very tree it would replace. (The browser
+// install starts after it, in the background, and touches none of that.)
 const bootCompleteMarker = "/run/sandbox-boot-complete"
 
 // configSwapScript exchanges the staged tree with the live one and runs the
