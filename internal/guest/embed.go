@@ -42,6 +42,11 @@ const ConfigRoot = "/usr/local/share/sandbox-config"
 // mention this path as a literal; this constant is the source of truth.
 const BrowserMCPLauncher = "/usr/local/bin/sandbox-browser-mcp"
 
+// BrowserMCPPackageDir is where the browser MCP's package.json and
+// package-lock.json live in the guest. install-browser-mcp.sh mentions this
+// path as a literal; this constant is the source of truth.
+const BrowserMCPPackageDir = "/usr/local/share/sandbox-browser-mcp"
+
 // guestPath maps an embedded path to its install location and permissions.
 // An empty path means the file is not delivered to the guest.
 func guestPath(p string) (string, string) {
@@ -63,6 +68,9 @@ func guestPath(p string) (string, string) {
 	}
 	if rel, ok := trimPrefix(p, "files/opencode/"); ok {
 		return "/etc/opencode/" + rel, "0644"
+	}
+	if rel, ok := trimPrefix(p, "files/browser-mcp/"); ok {
+		return BrowserMCPPackageDir + "/" + rel, "0644"
 	}
 	if rel, ok := trimPrefix(p, "files/cloud-init/"); ok {
 		return "/etc/cloud/cloud.cfg.d/" + rel, "0644"

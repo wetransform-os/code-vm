@@ -3,4 +3,41 @@
   extends: [
     "github>wetransform/renovate-config:default.json5",
   ],
+  // The browser tool's Playwright MCP server and its whole dependency tree are
+  // pinned by internal/guest/files/browser-mcp/package-lock.json, installed in
+  // the guest with `npm ci`. Lockfile maintenance moves the transitive pins.
+  npm: {
+    lockFileMaintenance: {
+      enabled: true,
+    },
+  },
+  packageRules: [
+    {
+      matchFileNames: ["internal/guest/files/browser-mcp/package.json"],
+      rangeStrategy: "pin",
+      prBodyNotes: [
+        "Browser tool update: re-check the playwright-core nativeDeps list (the Chromium libraries) in `internal/guest/files/scripts/provision-system.sh`, and run `mise run test:vm`.",
+      ],
+    },
+    {
+      // The Node the browser tool runs on (regex manager below).
+      matchFileNames: ["internal/guest/files/scripts/install-browser-mcp.sh"],
+      prBodyNotes: [
+        "Browser tool update: run `mise run test:vm`.",
+      ],
+    },
+  ],
+  customManagers: [
+    {
+      // The browser tool's Node pin: the line after a
+      // `# renovate: datasource=... depName=...` comment.
+      customType: "regex",
+      managerFilePatterns: [
+        "/^internal/guest/files/scripts/install-browser-mcp\\.sh$/",
+      ],
+      matchStrings: [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n[A-Z_]+=(?<currentValue>\\S+)",
+      ],
+    },
+  ],
 }
