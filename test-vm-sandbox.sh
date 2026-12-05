@@ -557,6 +557,50 @@ assert_ok "the launcher explains a missing install" bash -c \
     "${CODE_VM_STR} -- /usr/local/bin/sandbox-browser-mcp < /dev/null 2>&1 | grep -q 'journalctl -u sandbox-browser-install'"
 adm mv /opt/playwright-mcp.suite-aside /opt/playwright-mcp > /dev/null 2>&1
 
+# Claude Code registration in ~/.claude.json (written as the agent, never by root).
+assert_ok "Claude Code has the browser MCP server registered" \
+    bash -c "[ \"\$($CODE_VM_STR -- jq -r .mcpServers.browser.command /home/$AGENT_USER/.claude.json)\" = /usr/local/bin/sandbox-browser-mcp ]"
+assert_ok ".claude.json stays agent-owned 0600" \
+    bash -c "[ \"\$(limactl shell $INSTANCE sudo stat -c '%u %a' /home/$AGENT_USER/.claude.json)\" = '$(id -u) 600' ]"
+# An already-correct file is not rewritten (same inode, same mtime).
+BEFORE=$(adm stat -c '%i %Y' "/home/$AGENT_USER/.claude.json")
+sleep 1
+assert_ok "config apply with the entry in place" "${CODE_VM_ARGS[@]}" config apply
+assert_ok "an already-correct .claude.json is not rewritten" \
+    bash -c "[ \"\$(limactl shell $INSTANCE sudo stat -c '%i %Y' /home/$AGENT_USER/.claude.json)\" = '$BEFORE' ]"
+# Removal by the agent is undone by config apply; other keys survive.
+agent sh -c 'jq "del(.mcpServers.browser) | .suiteMarker = 42 | .mcpServers.mine = {\"type\":\"stdio\",\"command\":\"true\"}" ~/.claude.json > ~/.cj && mv ~/.cj ~/.claude.json'
+assert_ok "config apply restores a removed browser registration" "${CODE_VM_ARGS[@]}" config apply
+assert_ok "the registration is back" bash -c "[ \"\$($CODE_VM_STR -- jq -r .mcpServers.browser.command /home/$AGENT_USER/.claude.json)\" = /usr/local/bin/sandbox-browser-mcp ]"
+assert_ok "other keys and the user's own MCP servers survive" \
+    bash -c "[ \"\$($CODE_VM_STR -- jq -r '.suiteMarker, .mcpServers.mine.command' /home/$AGENT_USER/.claude.json | tr '\n' ' ')\" = '42 true ' ]"
+# A large file is merged, not truncated. The padding is built inside jq: a
+# 20 MB command-line argument exceeds Linux's per-argument limit.
+agent sh -c 'jq ".suitePad = (\"x\" * 20000000) | del(.mcpServers.browser)" ~/.claude.json > ~/.cj && mv ~/.cj ~/.claude.json'
+assert_ok "the 20 MB padding is in place before the apply" bash -c "[ \"\$($CODE_VM_STR -- jq -r '.suitePad | length' /home/$AGENT_USER/.claude.json)\" = 20000000 ]"
+assert_ok "config apply handles a 20 MB .claude.json" "${CODE_VM_ARGS[@]}" config apply
+assert_ok "large file keeps its content and gains the entry" bash -c \
+    "[ \"\$($CODE_VM_STR -- jq -r '(.suitePad | length), .mcpServers.browser.command' /home/$AGENT_USER/.claude.json | tr '\n' ' ')\" = '20000000 /usr/local/bin/sandbox-browser-mcp ' ]"
+agent sh -c 'cp ~/.claude.json ~/.cj.bak'
+# Inputs that are not exactly one JSON object are left alone, and apply still
+# succeeds. An empty file is the dangerous one: jq succeeds on it and prints
+# nothing.
+for bad in 'not json{' '' '[]' '{"a":1} {"b":2}'; do
+    agent sh -c "printf '%s' '$bad' > ~/.claude.json"
+    assert_ok "config apply succeeds with .claude.json = '$bad'" "${CODE_VM_ARGS[@]}" config apply
+    assert_ok ".claude.json = '$bad' is left untouched" \
+        bash -c "[ \"\$($CODE_VM_STR -- cat /home/$AGENT_USER/.claude.json)\" = '$bad' ]"
+done
+# A FIFO must not hang the boot or the apply.
+agent sh -c 'rm -f ~/.claude.json && mkfifo ~/.claude.json'
+assert_ok "config apply completes with a FIFO at .claude.json" with_deadline 120 "${CODE_VM_ARGS[@]}" config apply
+agent sh -c 'rm -f ~/.claude.json && mv ~/.cj.bak ~/.claude.json && jq "del(.suitePad, .suiteMarker, .mcpServers.mine)" ~/.claude.json > ~/.cj && mv ~/.cj ~/.claude.json'
+# A missing file is created with just the registration.
+agent sh -c 'mv ~/.claude.json ~/.cj.bak'
+assert_ok "config apply creates a missing .claude.json with the registration" bash -c \
+    "${CODE_VM_STR} config apply >/dev/null && [ \"\$($CODE_VM_STR -- jq -r .mcpServers.browser.command /home/$AGENT_USER/.claude.json)\" = /usr/local/bin/sandbox-browser-mcp ]"
+agent sh -c 'mv ~/.cj.bak ~/.claude.json'
+
 echo ""
 echo "── Docker networking ─────────────────────────────────────────────"
 
