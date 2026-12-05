@@ -490,25 +490,44 @@ assert_ok "start does not wait for the browser install" bash -c \
      inst=\$(limactl shell $INSTANCE systemctl show -p ExecMainStartTimestampMonotonic --value sandbox-browser-install.service) && \
      [ \"\$boot\" -gt 0 ] && [ \"\$inst\" -gt 0 ] && [ \"\$boot\" -le \"\$inst\" ]"
 # Found by name, not by layout. `--browser chromium` runs the full Chrome for
-# Testing build, so that is the only executable installed.
-BROWSER_BIN=$(adm find -L /opt/playwright-mcp/browsers -type f -name chrome 2> /dev/null | head -1)
+# Testing build, so that is the only executable installed. Everything that
+# walks or loads the downloaded tree runs as the agent, never as root.
+BROWSER_BIN=$(agent find -L /opt/playwright-mcp/browsers -type f -name chrome 2> /dev/null | head -1)
 assert_ok "the browser is installed" test -n "$BROWSER_BIN"
 assert_ok "the browser lacks no shared library" bash -c \
-    "[ -n '$BROWSER_BIN' ] && out=\$(limactl shell $INSTANCE sudo ldd '$BROWSER_BIN') && ! grep -q 'not found' <<< \"\$out\""
+    "[ -n '$BROWSER_BIN' ] && out=\$($CODE_VM_STR -- ldd '$BROWSER_BIN') && ! grep -q 'not found' <<< \"\$out\""
 assert_ok "the agent can run the private Node" agent /opt/playwright-mcp/node/bin/node --version
 assert_ok "the agent can execute the browser" agent test -x "$BROWSER_BIN"
 assert_fails "Node is not on the agent's PATH" agent sh -c 'command -v npm || command -v node'
 assert_fails "the agent cannot write the browser install" agent test -w /opt/playwright-mcp/
 assert_fails "the agent cannot write the launcher" agent test -w /usr/local/bin/sandbox-browser-mcp
-assert_ok "the install is root-owned, not group- or world-writable, and has no set-id bit" bash -c \
-    "limactl shell $INSTANCE sudo test -d /opt/playwright-mcp/ && \
-     [ -z \"\$(limactl shell $INSTANCE sudo find -L /opt/playwright-mcp \\( ! -user root -o ! -group root -o -perm /022 -o -perm /6000 \\) -print -quit)\" ]"
+# shellcheck disable=SC2016 # expanded by the guest shell
+assert_ok "the install is root-owned, not group- or world-writable, and has no set-id bit" \
+    agent sh -c 'test -d /opt/playwright-mcp/ && out=$(find -L /opt/playwright-mcp \( ! -user root -o ! -group root -o -perm /022 -o -perm /6000 \) -print -quit) && [ -z "$out" ]'
 # Downloaded code never runs as root: the fetch user is confined to Squid.
 assert_ok "the fetch user exists" adm id -u sandbox-browser
+assert_ok "the fetch user may not use cron" adm grep -qx sandbox-browser /etc/cron.deny
+assert_ok "the fetch user may not use at" adm grep -qx sandbox-browser /etc/at.deny
+assert_ok "the fetch user's password is locked" bash -c \
+    "limactl shell $INSTANCE sudo passwd -S sandbox-browser | awk '{ print \$2 }' | grep -qx L"
+assert_ok "the fetch user's account does not expire (setpriv keeps working)" bash -c \
+    "limactl shell $INSTANCE sudo chage -l sandbox-browser | grep -Eq '^Account expires[[:space:]]*: never'"
 assert_fails "the fetch user has no direct egress" \
     adm setpriv --reuid sandbox-browser --regid sandbox-browser --clear-groups curl -fsS --noproxy '*' --max-time 10 -o /dev/null https://registry.npmjs.org/
+# The marker names the MCP version, the Node version and the lockfile's
+# hash, so a lockfile-only change installs afresh.
+BROWSER_PKG=internal/guest/files/browser-mcp
+BROWSER_PINS="$(jq -r '.dependencies["@playwright/mcp"]' "$BROWSER_PKG/package.json") node$(sed -n 's/^NODE_VERSION=//p' internal/guest/files/scripts/install-browser-mcp.sh) lock$({ sha256sum "$BROWSER_PKG/package-lock.json" 2> /dev/null || shasum -a 256 "$BROWSER_PKG/package-lock.json"; } | cut -c1-12)"
 assert_ok "the installed version matches the pins" bash -c \
-    "[ \"\$(limactl shell $INSTANCE sudo cat /opt/playwright-mcp/.version)\" = \"\$(sed -n 's/^PLAYWRIGHT_MCP_VERSION=//p' internal/guest/files/scripts/install-browser-mcp.sh) node\$(sed -n 's/^NODE_VERSION=//p' internal/guest/files/scripts/install-browser-mcp.sh)\" ]"
+    "[ \"\$(limactl shell $INSTANCE cat /opt/playwright-mcp/.version)\" = '$BROWSER_PINS' ]"
+assert_ok "the install was made from the shipped lockfile" bash -c \
+    "limactl shell $INSTANCE cat /opt/playwright-mcp/package-lock.json | cmp -s - $BROWSER_PKG/package-lock.json"
+assert_ok "playwright-core is the version the lockfile pins" bash -c \
+    "[ \"\$(limactl shell $INSTANCE jq -r .version /opt/playwright-mcp/node_modules/playwright-core/package.json)\" = \"\$(jq -r '.packages[\"node_modules/playwright-core\"].version' $BROWSER_PKG/package-lock.json)\" ]"
+# Only root can create the install lock (/run/lock is world-writable).
+assert_ok "the install lock is in a root-only directory" bash -c \
+    "[ \"\$(limactl shell $INSTANCE stat -c '%U %a' /run/sandbox-browser-install.lock)\" = 'root 644' ] && \
+     ! limactl shell $INSTANCE test -e /run/lock/sandbox-browser-install.lock"
 # A failing install leaves the working one in place, and a bad MCP pin fails
 # before anything is downloaded.
 assert_fails "an install of a nonexistent version fails" \
@@ -516,8 +535,12 @@ assert_fails "an install of a nonexistent version fails" \
 assert_ok "a failed install keeps the previous install" bash -c \
     "limactl shell $INSTANCE sudo cat /opt/playwright-mcp/.version | grep -qv '^0.0.0-does-not-exist' && limactl shell $INSTANCE sudo test -x '$BROWSER_BIN'"
 assert_fails "a failed install leaves no staging directory" adm sh -c 'ls -d /var/lib/sandbox-browser-fetch/stage.* /opt/playwright-mcp-*.new.* 2>/dev/null | grep -q .'
-assert_ok "only the active version directory remains" bash -c \
-    "[ \"\$(limactl shell $INSTANCE sh -c 'ls -d /opt/playwright-mcp-*' | wc -l)\" = 1 ]"
+# The active version and, after an upgrade, the previous one (for sessions
+# started on it); nothing else.
+assert_ok "only the active and at most the previous version directory remain" bash -c \
+    "dirs=\$(limactl shell $INSTANCE sh -c 'ls -d /opt/playwright-mcp-*') && \
+     [ \"\$(wc -l <<< \"\$dirs\")\" -le 2 ] && \
+     grep -qx \"\$(limactl shell $INSTANCE readlink -f /opt/playwright-mcp)\" <<< \"\$dirs\""
 # Concurrent runs serialize (the second waits on the lock and then finds the
 # pins already installed). Both must succeed.
 # shellcheck disable=SC2016 # expanded by the guest shell
@@ -530,32 +553,128 @@ assert_ok "two concurrent installer runs both succeed" \
 assert_ok "hard links to other users' files are refused (fs.protected_hardlinks)" \
     bash -c "[ \"\$(limactl shell $INSTANCE cat /proc/sys/fs/protected_hardlinks)\" = 1 ]"
 FETCH_SCRIPT=/usr/local/lib/sandbox/fetch-browser-mcp.sh
-adm cp -p "$FETCH_SCRIPT" /root/fetch-browser-mcp.suite-aside > /dev/null 2>&1
+FAIL_DROPIN=/run/systemd/system/sandbox-browser-install.service.d
+REAL_INSTALL=$(adm readlink -f /opt/playwright-mcp)
+# Everything this part changes in the guest is undone here, also when the
+# suite is interrupted (it matters with CODE_VM_KEEP=1): the real fetch
+# script from the checkout, the install unit without the failure drop-in, and
+# the real install active.
+restore_browser_install() {
+    adm sh -c "cat > $FETCH_SCRIPT && chmod 0755 $FETCH_SCRIPT" < internal/guest/files/scripts/fetch-browser-mcp.sh > /dev/null 2>&1
+    adm sh -c "rm -rf $FAIL_DROPIN && systemctl daemon-reload" > /dev/null 2>&1
+    adm sh -c "test -e /opt/playwright-mcp.suite-aside && mv -T /opt/playwright-mcp.suite-aside /opt/playwright-mcp" > /dev/null 2>&1
+    [ -n "$REAL_INSTALL" ] &&
+        adm sh -c "ln -sfn $(basename "$REAL_INSTALL") /opt/playwright-mcp.link.tmp && mv -T /opt/playwright-mcp.link.tmp /opt/playwright-mcp && rm -rf /opt/playwright-mcp-*suite*" > /dev/null 2>&1
+    adm sh -c "systemctl reset-failed sandbox-browser-install; systemctl restart sandbox-browser-install" > /dev/null 2>&1
+}
+trap 'restore_browser_install; cleanup' EXIT
+trap 'exit 130' INT TERM
 adm rm -f /tmp/browser-fetch-probe > /dev/null 2>&1
 # shellcheck disable=SC2016 # expanded by the stub, guest-side
 printf '%s\n' '#!/bin/sh' \
     'p=/tmp/browser-fetch-probe; echo ran > "$p"' \
     '[ -e /proc/self/fd/9 ] && echo fd9 >> "$p"' \
+    '[ "$(ps -o sid= -p $$ | tr -d " ")" = $$ ] && echo own-session >> "$p"' \
+    '[ "$(readlink /proc/self/fd/0)" = /dev/null ] && echo stdin-null >> "$p"' \
     'mv "$1/out" "$1/out.old" 2> /dev/null; ln -sT /etc "$1/out" 2> /dev/null && echo out-replaced >> "$p"' \
     'mv "$1" "$1.moved" 2> /dev/null && echo stage-moved >> "$p"' \
     'exit 0' |
     adm sh -c "cat > $FETCH_SCRIPT && chmod 0755 $FETCH_SCRIPT" > /dev/null 2>&1
 assert_fails "an install from a hostile fetch fails" \
     adm env BROWSER_MCP_VERSION=0.0.85 /usr/local/lib/sandbox/install-browser-mcp.sh
-adm mv /root/fetch-browser-mcp.suite-aside "$FETCH_SCRIPT" > /dev/null 2>&1
 PROBE=$(adm cat /tmp/browser-fetch-probe 2> /dev/null)
 assert_ok "the hostile fetch ran as the fetch user" bash -c "grep -qx ran <<< '$PROBE'"
 assert_fails "the fetch user cannot replace its output directory" bash -c "grep -qx out-replaced <<< '$PROBE'"
 assert_fails "the fetch user cannot move the staging directory" bash -c "grep -qx stage-moved <<< '$PROBE'"
 assert_fails "the fetch child does not inherit the install lock's fd" bash -c "grep -qx fd9 <<< '$PROBE'"
+assert_ok "the fetch runs in a session of its own (no controlling terminal)" bash -c "grep -qx own-session <<< '$PROBE'"
+assert_ok "the fetch reads nothing from the caller's stdin" bash -c "grep -qx stdin-null <<< '$PROBE'"
 assert_ok "a hostile fetch publishes nothing" bash -c \
     "[ -z \"\$(limactl shell $INSTANCE sh -c 'ls -d /opt/playwright-mcp-0.0.85-* /opt/playwright-mcp-*.new.* 2> /dev/null')\" ] && \
      limactl shell $INSTANCE sudo cat /opt/playwright-mcp/.version | grep -qv '^0.0.85 '"
-# Before the install exists, the launcher says why.
-adm mv /opt/playwright-mcp /opt/playwright-mcp.suite-aside > /dev/null 2>&1
-assert_ok "the launcher explains a missing install" bash -c \
-    "${CODE_VM_STR} -- /usr/local/bin/sandbox-browser-mcp < /dev/null 2>&1 | grep -q 'journalctl -u sandbox-browser-install'"
-adm mv /opt/playwright-mcp.suite-aside /opt/playwright-mcp > /dev/null 2>&1
+# An upgrade keeps the version it replaces, for sessions started on it, and
+# removes anything older. A stand-in fetch produces a minimal install whose
+# "node" prints how the launcher started it.
+adm mkdir /opt/playwright-mcp-0.0.0-suite-stale > /dev/null 2>&1
+adm sh -c "echo canary > /etc/sandbox-suite-canary" > /dev/null 2>&1
+# shellcheck disable=SC2016 # expanded by the stub, guest-side
+printf '%s\n' '#!/bin/sh' \
+    'o="$1/out"' \
+    'mkdir -p "$o/node-dist/bin" "$o/node_modules/@playwright/mcp" "$o/browsers/suite"' \
+    'ln -s node-dist "$o/node"' \
+    'printf "#!/bin/sh\necho \"\$0 \$PLAYWRIGHT_BROWSERS_PATH\"\n" > "$o/node-dist/bin/node"' \
+    'printf "#!/bin/sh\n" > "$o/browsers/suite/chrome"' \
+    'chmod 0755 "$o/node-dist/bin/node" "$o/browsers/suite/chrome"' \
+    ': > "$o/node_modules/@playwright/mcp/cli.js"' \
+    'ln -s /etc/sandbox-suite-canary "$o/.version"' |
+    adm sh -c "cat > $FETCH_SCRIPT && chmod 0755 $FETCH_SCRIPT" > /dev/null 2>&1
+assert_ok "an upgrade installs" adm env BROWSER_MCP_VERSION=0.0.1-suite /usr/local/lib/sandbox/install-browser-mcp.sh
+assert_ok "a fetched .version symlink does not make root write through it" bash -c \
+    "[ \"\$(limactl shell $INSTANCE cat /etc/sandbox-suite-canary)\" = canary ] && \
+     limactl shell $INSTANCE sh -c '[ -f /opt/playwright-mcp/.version ] && [ ! -L /opt/playwright-mcp/.version ]'"
+adm rm -f /etc/sandbox-suite-canary > /dev/null 2>&1
+assert_ok "the upgrade is active" bash -c \
+    "limactl shell $INSTANCE readlink -f /opt/playwright-mcp | grep -q '^/opt/playwright-mcp-0.0.1-suite-'"
+assert_ok "the upgrade keeps the previous version" adm test -x "$REAL_INSTALL/node/bin/node"
+assert_fails "the upgrade removes older versions" adm test -e /opt/playwright-mcp-0.0.0-suite-stale
+# The launcher resolves the symlink once: node and the browsers come from the
+# same install, whatever the symlink points at later.
+# shellcheck disable=SC2016 # expanded by the guest shell
+assert_ok "the launcher runs node and the browsers from one resolved install" bash -c \
+    "out=\$($CODE_VM_STR -- /usr/local/bin/sandbox-browser-mcp < /dev/null) && \
+     dir=\$(limactl shell $INSTANCE readlink -f /opt/playwright-mcp) && \
+     [ \"\$out\" = \"\$dir/node/bin/node \$dir/browsers\" ]"
+# A fetch whose node is a link to a file outside the install (one anybody
+# can edit) publishes nothing.
+# shellcheck disable=SC2016 # expanded by the stub, guest-side
+printf '%s\n' '#!/bin/sh' \
+    'o="$1/out"' \
+    'mkdir -p "$o/node-dist/bin" "$o/node_modules/@playwright/mcp" "$o/browsers/suite"' \
+    'ln -s node-dist "$o/node"' \
+    'printf "#!/bin/sh\n" > /tmp/suite-outside-node && chmod 0777 /tmp/suite-outside-node' \
+    'ln -s /tmp/suite-outside-node "$o/node-dist/bin/node"' \
+    'printf "#!/bin/sh\n" > "$o/browsers/suite/chrome"' \
+    'chmod 0755 "$o/browsers/suite/chrome"' \
+    ': > "$o/node_modules/@playwright/mcp/cli.js"' |
+    adm sh -c "cat > $FETCH_SCRIPT && chmod 0755 $FETCH_SCRIPT" > /dev/null 2>&1
+ACTIVE_BEFORE=$(adm readlink -f /opt/playwright-mcp 2> /dev/null)
+assert_fails "an install whose symlinks leave the tree fails" \
+    adm env BROWSER_MCP_VERSION=0.0.2-suite /usr/local/lib/sandbox/install-browser-mcp.sh
+assert_ok "an install whose symlinks leave the tree publishes nothing" bash -c \
+    "[ \"\$(limactl shell $INSTANCE readlink -f /opt/playwright-mcp)\" = '$ACTIVE_BEFORE' ] && \
+     [ -z \"\$(limactl shell $INSTANCE sh -c 'ls -d /opt/playwright-mcp-0.0.2-suite-* /opt/playwright-mcp-*.new.* 2> /dev/null')\" ]"
+adm rm -f /tmp/suite-outside-node > /dev/null 2>&1
+adm sh -c "ln -sfn $(basename "$REAL_INSTALL") /opt/playwright-mcp.link.tmp && mv -T /opt/playwright-mcp.link.tmp /opt/playwright-mcp && rm -rf /opt/playwright-mcp-*suite*" > /dev/null 2>&1
+adm sh -c "cat > $FETCH_SCRIPT && chmod 0755 $FETCH_SCRIPT" < internal/guest/files/scripts/fetch-browser-mcp.sh > /dev/null 2>&1
+assert_ok "the real fetch script is back in place" bash -c \
+    "limactl shell $INSTANCE cat $FETCH_SCRIPT | cmp -s - internal/guest/files/scripts/fetch-browser-mcp.sh"
+assert_ok "the real install is active again" bash -c \
+    "[ \"\$(limactl shell $INSTANCE cat /opt/playwright-mcp/.version)\" = '$BROWSER_PINS' ]"
+# Before the install exists, the launcher says why: still installing, retrying
+# after a failure, or failed for good, with the commands the user runs.
+assert_ok "the install unit retries a failure" bash -c \
+    "[ \"\$(limactl shell $INSTANCE systemctl show -p Restart --value sandbox-browser-install)\" = on-failure ]"
+adm mv -T /opt/playwright-mcp /opt/playwright-mcp.suite-aside > /dev/null 2>&1
+assert_ok "the launcher explains an install in progress" bash -c \
+    "${CODE_VM_STR} -- /usr/local/bin/sandbox-browser-mcp < /dev/null 2>&1 | grep -q 'not installed yet'"
+adm sh -c "mkdir -p $FAIL_DROPIN && printf '[Service]\nExecStart=\nExecStart=/bin/false\nRestartSec=1h\n' > $FAIL_DROPIN/suite-fail.conf && systemctl daemon-reload" > /dev/null 2>&1
+adm systemctl restart sandbox-browser-install > /dev/null 2>&1
+assert_ok "a failed install waits for its retry" bash -c \
+    "[ \"\$(limactl shell $INSTANCE systemctl show -p SubState --value sandbox-browser-install)\" = auto-restart ]"
+assert_ok "the launcher explains an install that will retry" bash -c \
+    "${CODE_VM_STR} -- /usr/local/bin/sandbox-browser-mcp < /dev/null 2>&1 | grep -q 'retries automatically'"
+adm sh -c "printf '[Service]\nRestart=no\n' > $FAIL_DROPIN/suite-norestart.conf && systemctl daemon-reload" > /dev/null 2>&1
+adm systemctl restart sandbox-browser-install > /dev/null 2>&1
+assert_ok "the launcher explains a failed install and what to run" bash -c \
+    "out=\$(${CODE_VM_STR} -- /usr/local/bin/sandbox-browser-mcp < /dev/null 2>&1); \
+     grep -qF 'code-vm admin -- sudo journalctl -u sandbox-browser-install' <<< \"\$out\" && \
+     grep -qF 'code-vm admin -- sudo systemctl reset-failed sandbox-browser-install' <<< \"\$out\" && \
+     grep -qF 'code-vm admin -- sudo systemctl restart sandbox-browser-install' <<< \"\$out\""
+restore_browser_install
+trap cleanup EXIT
+assert_ok "the install unit is active again" adm systemctl is-active --quiet sandbox-browser-install
+assert_ok "the install is back" bash -c \
+    "[ \"\$(limactl shell $INSTANCE cat /opt/playwright-mcp/.version)\" = '$BROWSER_PINS' ]"
 
 # Claude Code registration in ~/.claude.json (written as the agent, never by root).
 assert_ok "Claude Code has the browser MCP server registered" \
@@ -590,6 +709,10 @@ for bad in 'not json{' '' '[]' '{"a":1} {"b":2}'; do
     assert_ok "config apply succeeds with .claude.json = '$bad'" "${CODE_VM_ARGS[@]}" config apply
     assert_ok ".claude.json = '$bad' is left untouched" \
         bash -c "[ \"\$($CODE_VM_STR -- cat /home/$AGENT_USER/.claude.json)\" = '$bad' ]"
+    # cat of a missing file prints nothing too: the file must still be there,
+    # a regular file of exactly the bytes written.
+    assert_ok ".claude.json = '$bad' still exists with its size" \
+        bash -c "[ \"\$(limactl shell $INSTANCE sudo stat -c '%F %s' /home/$AGENT_USER/.claude.json)\" = \"regular\$([ -z '$bad' ] && echo ' empty') file ${#bad}\" ]"
 done
 # A FIFO must not hang the boot or the apply.
 agent sh -c 'rm -f ~/.claude.json && mkfifo ~/.claude.json'
@@ -611,24 +734,42 @@ for _ in $(seq 30); do
     agent curl -fsS -o /dev/null --max-time 2 --noproxy '*' http://localhost:8765/ 2> /dev/null && break
     sleep 1
 done
-assert_ok "the agent's browser renders a localhost page and screenshots it" \
-    agent python3 -I testdata/browser-mcp-smoke.py http://localhost:8765/ --expect-text "Press me"
+# The launcher prunes output older than a week, and keeps the rest.
+agent sh -c 'mkdir -p ~/.cache/sandbox-browser-mcp && touch -d "10 days ago" ~/.cache/sandbox-browser-mcp/suite-stale.log && touch ~/.cache/sandbox-browser-mcp/suite-fresh.log'
+assert_ok "the agent's browser renders a localhost page, clicks it and screenshots it" \
+    agent python3 -I testdata/browser-mcp-smoke.py http://localhost:8765/ --expect-text "Press me" \
+    --click "Press me" --expect-after-click "Pressed"
+assert_fails "the launcher prunes output older than a week" \
+    agent test -e "/home/$AGENT_USER/.cache/sandbox-browser-mcp/suite-stale.log"
+assert_ok "the launcher keeps recent output" \
+    agent test -e "/home/$AGENT_USER/.cache/sandbox-browser-mcp/suite-fresh.log"
+agent rm -f "/home/$AGENT_USER/.cache/sandbox-browser-mcp/suite-fresh.log" > /dev/null 2>&1
 assert_ok "the browser reaches a dev server on IPv6 loopback" \
     agent python3 -I testdata/browser-mcp-smoke.py "http://[::1]:8765/" --expect-text "Press me"
 assert_ok "the browser reaches a *.localhost name directly" \
     agent python3 -I testdata/browser-mcp-smoke.py http://app.localhost:8765/ --expect-text "Press me"
+# A name of this run's own, so a denial left in the log by an earlier run
+# cannot satisfy the check.
+BLOCKED_HOST="browser-$RANDOM$RANDOM.example.net"
 assert_ok "the browser cannot reach a host off the allowlist" \
-    agent python3 -I testdata/browser-mcp-smoke.py https://example.net/ --expect-error
+    agent python3 -I testdata/browser-mcp-smoke.py "https://$BLOCKED_HOST/" --expect-error
 assert_ok "the blocked browser request shows up in the proxy log" \
-    bash -c "${CODE_VM_STR} proxy-log denied | grep -q example.net"
+    bash -c "${CODE_VM_STR} proxy-log denied | grep -qF '$BLOCKED_HOST'"
 kill "$HTTP_PID" 2> /dev/null
 agent pkill -f 'http.server 8765' > /dev/null 2>&1 || true
 # The MCP server's logs and snapshots go to the cache dir, never the workspace
 # (the agent's working directory here is the checkout root).
 assert_ok "the browser's output stays out of the workspace" bash -c \
     "${CODE_VM_STR} -- test ! -e .playwright-mcp && ${CODE_VM_STR} -- ls /home/$AGENT_USER/.cache/sandbox-browser-mcp | grep -q console-"
+# Exact status tokens: OpenCode prints "✓ browser connected" or "✗ browser
+# failed"; Claude Code prints "<name>: <command>  - ✔ Connected" or
+# "- ✘ Failed to connect ...". A loose match would also take "disconnected".
 assert_ok "OpenCode reports the browser MCP server connected" \
-    bash -c "${CODE_VM_STR} -- opencode mcp list 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -Eq 'browser.*connected'"
+    bash -c "${CODE_VM_STR} -- opencode mcp list 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -Eq '(^|[[:space:]])✓ browser connected\$'"
+# Claude Code skips the health check in a folder it has not been told to
+# trust ("Not checked"); the agent's home is trusted.
+assert_ok "Claude Code loads the browser MCP server and reports it connected" \
+    bash -c "${CODE_VM_STR} -- sh -c 'cd && claude mcp list' 2>&1 | grep -Fqx 'browser: /usr/local/bin/sandbox-browser-mcp  - ✔ Connected'"
 
 echo ""
 echo "── Docker networking ─────────────────────────────────────────────"
