@@ -162,6 +162,26 @@ func TestPushConfigRefusesStaleGuestLockScript(t *testing.T) {
 	}
 }
 
+// lock-settings.sh runs register-browser-mcp.sh against the live agent, so a
+// guest whose helper is older than this binary's is refused the same way.
+func TestPushConfigRefusesStaleGuestHelperScript(t *testing.T) {
+	helper := guest.DataFile{Path: RegisterBrowserMCPScript, Content: "#!/bin/bash\necho new\n"}
+	// The fake answers every sha256sum with lock-settings.sh's digest: the
+	// lock script matches, the helper does not.
+	r := &fakeRunner{out: map[string][]byte{"sha256sum": guestHashOutput(lockScript)}}
+	d := testDeps(t, r)
+	files := []guest.DataFile{
+		{Path: guest.ConfigRoot + "/.claude/settings.json", Permissions: "0444", Content: "{}\n"},
+	}
+	err := PushConfig(context.Background(), d, files, lockScript, helper)
+	if err == nil || !strings.Contains(err.Error(), RegisterBrowserMCPScript) {
+		t.Fatalf("PushConfig with a stale guest helper = %v, want an error naming %s", err, RegisterBrowserMCPScript)
+	}
+	if r.ranAny("rm -rf") || r.ranAny("copy") || findCallIndex(r.calls, "sudo "+lockScript.Path) >= 0 {
+		t.Errorf("nothing may be pushed or locked when a guest helper is stale, calls=%v", r.calls)
+	}
+}
+
 // Lima reports Running as soon as ssh is up, while sandbox-boot.sh may still
 // be running lock-settings.sh itself. An apply must not interleave with
 // that: it waits for the boot-complete marker the readiness probe also

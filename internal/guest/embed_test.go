@@ -33,6 +33,7 @@ func TestDataFilesMapsGuestPaths(t *testing.T) {
 		{"/etc/systemd/system/sandbox-boot.service", "0644"},
 		{"/etc/systemd/system/sandbox-egress-early.service", "0644"},
 		{"/usr/local/lib/sandbox/early-egress.sh", "0755"},
+		{"/usr/local/lib/sandbox/register-browser-mcp.sh", "0755"},
 		{"/usr/local/lib/sandbox/agent-login-gate.sh", "0755"},
 		{"/usr/local/lib/sandbox/install-browser-mcp.sh", "0755"},
 		{"/usr/local/lib/sandbox/fetch-browser-mcp.sh", "0755"},
@@ -306,6 +307,19 @@ func TestBrowserMCPLockfilePinsThePackage(t *testing.T) {
 	for name, p := range lock.Packages {
 		if name != "" && p.Integrity == "" {
 			t.Errorf("lockfile entry %s has no integrity hash", name)
+		}
+	}
+}
+
+// The register and install scripts name the launcher and the package
+// directory as literals; they must match the Go constants.
+func TestBrowserScriptsUseTheGuestPaths(t *testing.T) {
+	for _, c := range []struct{ script, want string }{
+		{"/usr/local/lib/sandbox/register-browser-mcp.sh", `"command":"` + BrowserMCPLauncher + `"`},
+		{"/usr/local/lib/sandbox/install-browser-mcp.sh", "PKG_DIR=" + BrowserMCPPackageDir + "\n"},
+	} {
+		if !strings.Contains(dataFileByPath(t, c.script).Content, c.want) {
+			t.Errorf("%s does not contain %q", c.script, c.want)
 		}
 	}
 }
