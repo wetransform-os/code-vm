@@ -601,6 +601,35 @@ assert_ok "config apply creates a missing .claude.json with the registration" ba
     "${CODE_VM_STR} config apply >/dev/null && [ \"\$($CODE_VM_STR -- jq -r .mcpServers.browser.command /home/$AGENT_USER/.claude.json)\" = /usr/local/bin/sandbox-browser-mcp ]"
 agent sh -c 'mv ~/.cj.bak ~/.claude.json'
 
+# End to end: the agent's browser renders a page and screenshots it. The
+# server binds the IPv6 wildcard, which also serves IPv4 loopback.
+agent sh -c 'cd testdata/browser-page && exec python3 -m http.server 8765 --bind :: >/dev/null 2>&1' 2> /dev/null &
+HTTP_PID=$!
+# Poll rather than sleep: session setup plus Python startup can take a while
+# on a loaded host.
+for _ in $(seq 30); do
+    agent curl -fsS -o /dev/null --max-time 2 --noproxy '*' http://localhost:8765/ 2> /dev/null && break
+    sleep 1
+done
+assert_ok "the agent's browser renders a localhost page and screenshots it" \
+    agent python3 -I testdata/browser-mcp-smoke.py http://localhost:8765/ --expect-text "Press me"
+assert_ok "the browser reaches a dev server on IPv6 loopback" \
+    agent python3 -I testdata/browser-mcp-smoke.py "http://[::1]:8765/" --expect-text "Press me"
+assert_ok "the browser reaches a *.localhost name directly" \
+    agent python3 -I testdata/browser-mcp-smoke.py http://app.localhost:8765/ --expect-text "Press me"
+assert_ok "the browser cannot reach a host off the allowlist" \
+    agent python3 -I testdata/browser-mcp-smoke.py https://example.net/ --expect-error
+assert_ok "the blocked browser request shows up in the proxy log" \
+    bash -c "${CODE_VM_STR} proxy-log denied | grep -q example.net"
+kill "$HTTP_PID" 2> /dev/null
+agent pkill -f 'http.server 8765' > /dev/null 2>&1 || true
+# The MCP server's logs and snapshots go to the cache dir, never the workspace
+# (the agent's working directory here is the checkout root).
+assert_ok "the browser's output stays out of the workspace" bash -c \
+    "${CODE_VM_STR} -- test ! -e .playwright-mcp && ${CODE_VM_STR} -- ls /home/$AGENT_USER/.cache/sandbox-browser-mcp | grep -q console-"
+assert_ok "OpenCode reports the browser MCP server connected" \
+    bash -c "${CODE_VM_STR} -- opencode mcp list 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -Eq 'browser.*connected'"
+
 echo ""
 echo "── Docker networking ─────────────────────────────────────────────"
 
