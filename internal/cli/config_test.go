@@ -7,31 +7,36 @@ import (
 	"testing"
 
 	"github.com/wetransform/code-vm/internal/guest"
+	"github.com/wetransform/code-vm/internal/session"
 )
 
-// guestLockScriptHash answers `sha256sum` for the embedded lock-settings.sh,
-// as a guest provisioned by this binary would.
-func guestLockScriptHash(t *testing.T) string {
+// guestScriptHashes answers `sha256sum` for the scripts `config apply`
+// verifies (lock-settings.sh and the helper it runs), as a guest provisioned
+// by this binary would. Keyed by path, as the fake matches argv substrings.
+func guestScriptHashes(t *testing.T) map[string]string {
 	t.Helper()
 	files, err := guest.DataFiles()
 	if err != nil {
 		t.Fatal(err)
 	}
+	out := map[string]string{}
 	for _, f := range files {
-		if f.Path == "/usr/local/lib/sandbox/lock-settings.sh" {
+		if f.Path == session.LockSettingsScript || f.Path == session.RegisterBrowserMCPScript {
 			sum := sha256.Sum256([]byte(f.Content))
-			return hex.EncodeToString(sum[:]) + "  " + f.Path + "\n"
+			out[f.Path] = hex.EncodeToString(sum[:]) + "  " + f.Path + "\n"
 		}
 	}
-	t.Fatal("lock-settings.sh not among the embedded data files")
-	return ""
+	if len(out) != 2 {
+		t.Fatalf("verified scripts among the embedded data files = %d, want 2", len(out))
+	}
+	return out
 }
 
 func TestConfigApplyPushesCanonicalTreeAndLocks(t *testing.T) {
 	root := NewRootCmd()
 	withScratchConfig(t)
 	r := installFakeClient(t, "Running")
-	r.outputs = map[string]string{"sha256sum": guestLockScriptHash(t)}
+	r.outputs = guestScriptHashes(t)
 	root.SetArgs([]string{"config", "apply"})
 	if err := root.Execute(); err != nil {
 		t.Fatalf("config apply: %v", err)
@@ -95,7 +100,7 @@ func TestConfigApplyDoesNotDependOnProfiles(t *testing.T) {
 	withScratchConfig(t)
 	appendConfig(t, "profiles:\n  - not-installed\n")
 	r := installFakeClient(t, "Running")
-	r.outputs = map[string]string{"sha256sum": guestLockScriptHash(t)}
+	r.outputs = guestScriptHashes(t)
 	root.SetArgs([]string{"config", "apply"})
 	if err := root.Execute(); err != nil {
 		t.Fatalf("config apply with an uninstalled profile listed = %v, want success", err)

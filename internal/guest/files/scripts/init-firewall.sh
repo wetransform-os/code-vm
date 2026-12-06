@@ -66,6 +66,10 @@ DEFAULT_DOMAINS=(
     .services.gradle.org .plugins.gradle.org .plugins-artifacts.gradle.org
     .repo1.maven.org .repo.maven.apache.org
     .dl-cdn.alpinelinux.org .awscli.amazonaws.com
+    # The browser tool's Chromium download (install-browser-mcp.sh), as the
+    # pinned playwright-core's registry fetches it: its CDN, the mirror that
+    # CDN redirects other builds to, and where it redirects Chrome for Testing.
+    cdn.playwright.dev playwright.download.prss.microsoft.com storage.googleapis.com
     # Container registries
     .docker.io .docker.com
     .r2.cloudflarestorage.com

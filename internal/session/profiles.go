@@ -51,6 +51,13 @@ const ApplierScript = "/usr/local/lib/sandbox/apply-profiles.sh"
 // image's tools. An applier that comes to depend on a newer boot script
 // must switch this back to verify-and-refuse.
 //
+// One boot script is called on purpose: register-browser-mcp.sh, after the
+// profile files land, since a profile may ship ~/.claude.json. It is not a
+// newer-script dependency: the helper pairs with the browser launcher the
+// same boot installed, so the guest's own copy is the right one whatever
+// build applies, and a guest booted before the browser tool has neither (the
+// applier then skips the step).
+//
 // "Up to this build" is literal: the comparison is a hash, so a guest
 // applier from a newer code-vm is replaced too. Nothing in the guest records
 // which build delivered a script, and the binary running the apply is the

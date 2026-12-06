@@ -214,4 +214,17 @@ if [ "$STRICT" = 1 ] && [ "$HOOK_FAILED" = 1 ]; then
     exit 1
 fi
 
+# A profile may ship ~/.claude.json, installed over the browser MCP
+# registration lock-settings.sh made earlier in the boot. Re-assert it: the
+# helper merges only its own entry, so the profile's other keys stay.
+# The helper is a boot script, which `profile apply` does not replace: on a VM
+# booted by another build it is that build's copy, which is the right one, as
+# it registers the launcher that same boot installed. A VM booted before the
+# browser tool has neither, and nothing to register. See ApplyProfiles.
+REGISTER=/usr/local/lib/sandbox/register-browser-mcp.sh
+# shellcheck disable=SC2016 # expanded by the inner bash, as the agent
+if [ -f "$REGISTER" ] && ! run_as_agent_sh 'cd "$HOME" && timeout 60 bash "$1"' _ "$REGISTER"; then
+    echo "[profiles] WARNING: could not register the browser MCP server in ~/.claude.json" >&2
+fi
+
 log "Profiles applied"

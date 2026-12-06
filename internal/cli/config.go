@@ -53,7 +53,11 @@ func newConfigApplyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := session.PushConfig(ctx, agentDeps(cl, c, nil), files, lock); err != nil {
+			register, err := embeddedFile(session.RegisterBrowserMCPScript)
+			if err != nil {
+				return err
+			}
+			if err := session.PushConfig(ctx, agentDeps(cl, c, nil), files, lock, register); err != nil {
 				return fmt.Errorf("push config: %w", err)
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), "Config applied and locked. Running Claude sessions may need a restart to pick it up.")

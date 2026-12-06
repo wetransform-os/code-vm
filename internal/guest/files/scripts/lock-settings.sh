@@ -163,4 +163,17 @@ if [ "$(stat -c %i .)" != "$(stat -c %i "$AGENT_HOME/$(dirname "$SETTINGS_REL")"
     die "$AGENT_HOME/$(dirname "$SETTINGS_REL") was replaced while it was being locked; rerun"
 fi
 
+# Register the browser MCP server for Claude Code in ~/.claude.json. This runs
+# as the agent, not root: the file is the agent's own, so running as the agent
+# removes every symlink, hard-link and swap-race concern, and root never reads
+# or writes it. The registration is deliberately not locked (no
+# managed-mcp.json; see the design spec): the agent may remove it, and the next
+# boot or `config apply` restores it. A live Claude Code session rewriting the
+# file at the same moment can lose one of the two updates; that lost-update
+# limit is accepted.
+setpriv --reuid "$AGENT_UID" --regid "$AGENT_GID" --init-groups \
+    env -i HOME="/home/$AGENT_USER" PATH=/usr/local/bin:/usr/bin:/bin \
+    timeout 60 bash /usr/local/lib/sandbox/register-browser-mcp.sh ||
+    echo "[lock-settings] WARNING: could not register the browser MCP server in ~/.claude.json"
+
 echo "[lock-settings] Config restored from canonical and locked"

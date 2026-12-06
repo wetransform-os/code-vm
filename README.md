@@ -591,6 +591,43 @@ Notes:
   either restart the VM or run `code-vm profile apply` — code-vm
   re-resolves and re-pushes every time, never caching an old value.
 
+## Verifying UI in a browser
+
+Agents in every sandbox have a `browser` MCP tool: headless Chromium driven by
+[Playwright MCP](https://github.com/microsoft/playwright-mcp), registered for
+both Claude Code and OpenCode. An agent can open a page, read its accessibility
+snapshot and take a screenshot to check what it built.
+
+- **First boot.** The browser installs in the background, a minute or two after
+  `code-vm start` returns. Until it finishes, the tool says so. The download
+  runs as an unprivileged user through the proxy.
+- **A failed install.** A failed attempt is retried every five minutes, up to
+  six times, so a network that comes back heals it. When the tool reports that
+  the install failed, see why with
+  `code-vm admin -- sudo journalctl -u sandbox-browser-install`, then restart
+  the VM or retry with
+  `code-vm admin -- sudo systemctl reset-failed sandbox-browser-install` and
+  `code-vm admin -- sudo systemctl restart sandbox-browser-install`. Use
+  `restart`, not `start`: the unit stays active after a successful run, so
+  `start` does nothing.
+- **What it can reach.** Localhost dev servers, including `*.localhost` names
+  and `[::1]`, are reached directly. Everything else goes through the proxy and
+  follows the allowlist (`code-vm allow`).
+- **Versions.** Node is pinned in `install-browser-mcp.sh`; Playwright MCP and
+  every package it depends on are pinned by
+  `internal/guest/files/browser-mcp/package-lock.json`. Renovate bumps both. A
+  bump installs in the background on the VM's next restart; sessions already
+  running keep the previous version until they end.
+- **Upgrading code-vm.** The first restart after an upgrade that adds guest
+  packages needs network access: they install while the VM boots, before the
+  firewall is up.
+- **Claude Code registration.** It lives in `~/.claude.json` and is restored on
+  each boot and on `config apply`, so your own MCP servers keep working. When
+  the entry is already present, the file is not touched. Restart running Claude
+  sessions after a `config apply` that restored the entry. `browser` is a
+  reserved server name there: an entry of your own under that name is replaced
+  on the next boot or `config apply`.
+
 ## Security model
 
 The perimeter is the VM boundary. Inside it, the agent is separated from guest
