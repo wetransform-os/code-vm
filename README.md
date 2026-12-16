@@ -104,6 +104,7 @@ code-vm                          # interactive shell
 | `code-vm proxy-log [all\|denied\|allowed\|follow]` | Read the Squid access log |
 | `code-vm allow [domain...]` | Add domains to the allowlist and apply them live |
 | `code-vm forward <port>...` | Reach guest ports on the host's localhost until Ctrl-C |
+| `code-vm forward --reverse <port>...` | Reach host ports on the guest's 127.0.0.1 until Ctrl-C |
 | `code-vm ssh-target` | Print the SSH target (host, port, user, key) for Orca or an ssh_config alias |
 | `code-vm config apply` | Push this binary's locked Claude settings into the running VM |
 | `code-vm admin [-- cmd]` | Shell into the guest as `limaadmin` (sudo available) |
@@ -260,6 +261,52 @@ must already be running; `forward` does not boot it.
 
 What you open is served by the agent: treat a forwarded page like any other
 agent-authored content, and stop the forward when you are done.
+
+### Reaching host services from the guest
+
+The guest firewall rejects agent connections to the host gateway, the VM's
+route to the host's own services, in every firewall mode. (It does not cover
+a host service listening on the host's LAN or public address, which the agent
+can reach like any other machine in `open` mode, or through Squid in `audit`
+mode.) When the agent needs a service on the host, such as a
+local API or a `kubectl port-forward`/`ssh -L` to a remote one it should test
+against, open that port explicitly, for as long as you need it:
+
+```bash
+code-vm forward --reverse 8080        # host :8080 -> guest 127.0.0.1:8080
+code-vm forward --reverse 3000:5173   # host :3000 -> guest 127.0.0.1:5173
+```
+
+The spec order is `HOST_PORT:GUEST_PORT` in both directions. Like `forward`,
+the tunnel runs in the foreground over its own SSH connection and closes on
+Ctrl-C; nothing is persisted and the firewall is not changed. The host end is
+always `127.0.0.1`: other host addresses, and other machines the host can
+reach, cannot be targeted. The tunnel reaches only the port you name, so
+forward only services you would let the agent use directly, and never a proxy:
+that would hand the agent a way around the egress allowlist. The guest end
+binds the guest's `127.0.0.1`, where every process in the VM, the agent
+included, can use it while the command runs.
+
+Things to know:
+
+- If nothing listens on the host port, the tunnel still starts. Connections
+  in the guest open and then close at once (curl reports "Empty reply from
+  server"), and ssh prints `connect_to 127.0.0.1 port N: failed` in the
+  terminal running the forward.
+- A guest port that is already in use makes the command fail immediately.
+- The guest end is IPv4 only, so call it as `127.0.0.1`, not `localhost`. A
+  client that tries `::1` first for `localhost` misses the tunnel, and if a
+  guest service listens on `[::1]` at the same port (a dev server bound to
+  `localhost` often does), it reaches that service instead, without any
+  error. The command does not detect that case.
+- An HTTPS API forwarded this way is called as `127.0.0.1`, so its
+  certificate will not match. Keep the real name, pin it to the tunnel and
+  keep it off the proxy: the guest sends every name except `localhost` and
+  `127.0.0.1` through Squid, which would block it or reach the real remote
+  API instead, e.g.
+  `curl --noproxy api.example.com --resolve api.example.com:8443:127.0.0.1 https://api.example.com:8443/`.
+  Other proxy-aware clients need the name added to `no_proxy`.
+- Docker containers in the VM cannot reach it: their `localhost` is their own.
 
 ### Using the sandbox from Orca
 
@@ -675,7 +722,7 @@ These are consequences of the design, not oversights:
 ```bash
 mise run test:unit   # Go tests: config, template rendering, argv construction
 mise run lint        # golangci-lint + shellcheck
-mise run test:vm     # full VM suite; requires KVM on Linux, HVF on macOS
+mise run test:vm     # full VM suite; requires KVM on Linux, HVF on macOS, python3
 ```
 
 `mise run test:vm` builds its own throwaway VM (`code-sandbox-test`, minimal
