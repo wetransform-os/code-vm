@@ -2,7 +2,8 @@
 ###############################################################################
 # test-vm-sandbox.sh — VM sandbox security and functionality suite
 #
-# Requires KVM on Linux, HVF on macOS. Run via: mise run test:vm
+# Requires KVM on Linux, HVF on macOS, and curl and python3 on the host.
+# Run via: mise run test:vm
 #
 # Runs against a throwaway VM of its own, never the one in daily use. The suite
 # deletes and recreates its instance, flips firewall modes, and calls `code-vm
@@ -1547,6 +1548,123 @@ wait "$FORWARD_PID" 2> /dev/null
 assert_listeners "stopping forward closes the host port" 18081 '^$'
 agent docker rm -f code-vm-forward > /dev/null 2>&1
 assert_fails "forward rejects a bind address" "${CODE_VM_ARGS[@]}" forward 0.0.0.0:18081:18080
+
+# `forward --reverse` is the opening the other way: a server on the host's
+# loopback must reach the guest's loopback, and only its loopback, until it is
+# stopped. The firewall still rejects the host gateway throughout. The agent's
+# curl relies on its own no_proxy, as any tool it runs would.
+# Undone here, also when the suite is interrupted: the host server, its
+# directory and, with CODE_VM_KEEP=1 leaving the VM up, the tunnel.
+REVERSE_PID="" REVERSE_SERVER_PID=""
+# SIGTERM, not SIGINT: a background job starts with SIGINT ignored, and code-vm
+# only takes it back once the tunnel starts, so an early SIGINT would be lost
+# and the wait would never return.
+stop_reverse_test() {
+    [ -n "$REVERSE_PID" ] && kill -TERM "$REVERSE_PID" 2> /dev/null && wait "$REVERSE_PID" 2> /dev/null
+    [ -n "$REVERSE_SERVER_PID" ] && kill "$REVERSE_SERVER_PID" 2> /dev/null && wait "$REVERSE_SERVER_PID" 2> /dev/null
+    rm -rf "$REVERSE_DIR"
+    REVERSE_PID="" REVERSE_SERVER_PID=""
+}
+REVERSE_DIR=$(mktemp -d)
+trap 'stop_reverse_test; cleanup' EXIT
+trap 'exit 130' INT TERM
+# The host server serves a random token, so the check proves the tunnel reached
+# this server and not some other service that already held the host port.
+REVERSE_TOKEN="reverse-$RANDOM-$RANDOM"
+printf '%s' "$REVERSE_TOKEN" > "$REVERSE_DIR/token"
+REVERSE_SERVER_UP=no
+if ! command -v python3 > /dev/null 2>&1; then
+    REVERSE_SERVER_WHY="python3 is not installed on the host"
+else
+    REVERSE_SERVER_WHY="port taken?"
+    python3 -m http.server 18090 --bind 127.0.0.1 --directory "$REVERSE_DIR" > /dev/null 2>&1 &
+    REVERSE_SERVER_PID=$!
+    for _ in $(seq 20); do
+        if ! kill -0 "$REVERSE_SERVER_PID" 2> /dev/null; then
+            break # exited: most likely the host port is already taken
+        fi
+        if [ "$(curl -fsS --max-time 2 --noproxy '*' http://127.0.0.1:18090/token 2> /dev/null)" = "$REVERSE_TOKEN" ]; then
+            REVERSE_SERVER_UP=yes
+            break
+        fi
+        sleep 0.5
+    done
+fi
+# Opening the tunnel without our server behind it would hand the test VM
+# whatever else holds the host port, so a failed start stops here.
+if [ "$REVERSE_SERVER_UP" != yes ]; then
+    fail "forward --reverse test server listens on host 127.0.0.1:18090 ($REVERSE_SERVER_WHY); tunnel checks skipped"
+else
+    "${CODE_VM_ARGS[@]}" forward --reverse 18090:18091 > /dev/null 2>&1 &
+    REVERSE_PID=$!
+    # Poll rather than sleep: the tunnel's SSH setup can take a while on a
+    # loaded host.
+    REVERSE_GOT=""
+    for _ in $(seq 30); do
+        REVERSE_GOT=$(agent curl -fsS --max-time 2 http://127.0.0.1:18091/token 2> /dev/null) && break
+        sleep 1
+    done
+    if [ "$REVERSE_GOT" = "$REVERSE_TOKEN" ]; then
+        pass "forward --reverse makes a host port reachable from the agent"
+    else
+        fail "forward --reverse makes a host port reachable from the agent"
+    fi
+    # Prints the guest's listeners on 18091. Fails if the probe itself fails,
+    # so an unreachable guest never reads as "no listener".
+    guest_listeners_18091() {
+        local out
+        out=$(agent ss -tlnH 'sport = :18091') || return 1
+        awk '{ print $4 }' <<< "$out"
+    }
+    if REVERSE_LISTENERS=$(guest_listeners_18091) && [ -n "$REVERSE_LISTENERS" ] &&
+        ! grep -Evq '^127\.0\.0\.1:18091$' <<< "$REVERSE_LISTENERS"; then
+        pass "forward --reverse binds only the guest loopback"
+    else
+        fail "forward --reverse binds only the guest loopback (got: ${REVERSE_LISTENERS:-nothing})"
+    fi
+    # Ctrl-C is the documented way to stop it, so stop it with SIGINT; the
+    # tunnel is known to be up, so code-vm is listening for it by now. Bounded,
+    # with SIGTERM after, so a regression fails the check below, not the suite.
+    kill -INT "$REVERSE_PID" 2> /dev/null
+    for _ in $(seq 20); do
+        kill -0 "$REVERSE_PID" 2> /dev/null || break
+        sleep 0.5
+    done
+    if kill -0 "$REVERSE_PID" 2> /dev/null; then
+        fail "forward --reverse stops on SIGINT"
+        kill -TERM "$REVERSE_PID" 2> /dev/null
+    fi
+    wait "$REVERSE_PID" 2> /dev/null
+    REVERSE_PID=""
+    REVERSE_CLOSED=no
+    for _ in $(seq 10); do
+        if REVERSE_LISTENERS=$(guest_listeners_18091) && [ -z "$REVERSE_LISTENERS" ]; then
+            REVERSE_CLOSED=yes
+            break
+        fi
+        sleep 1
+    done
+    if [ "$REVERSE_CLOSED" = yes ]; then
+        pass "stopping forward --reverse closes the guest port"
+    else
+        fail "stopping forward --reverse closes the guest port"
+    fi
+    # Squid holds 3128 on every guest address; ExitOnForwardFailure must turn
+    # that into an exit, not a tunnel that forwards nothing. ssh's own message
+    # is required too, so a timeout or a failure before ssh even ran cannot
+    # pass. It runs while our server still holds host port 18090, so even a
+    # regression that opens the tunnel hands the VM only our token server.
+    TAKEN_OUT=$(with_deadline 20 "${CODE_VM_ARGS[@]}" forward --reverse 18090:3128 2>&1)
+    TAKEN_RC=$?
+    if [ "$TAKEN_RC" -ne 0 ] && grep -q "remote port forwarding failed" <<< "$TAKEN_OUT"; then
+        pass "forward --reverse fails when the guest port is taken"
+    else
+        fail "forward --reverse fails when the guest port is taken (rc=$TAKEN_RC): $(tail -n 3 <<< "$TAKEN_OUT")"
+    fi
+fi
+stop_reverse_test
+trap cleanup EXIT
+assert_fails "forward --reverse rejects a bind address" "${CODE_VM_ARGS[@]}" forward --reverse 0.0.0.0:18090:18091
 
 echo ""
 echo "── Firewall modes ────────────────────────────────────────────────"
