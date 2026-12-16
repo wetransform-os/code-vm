@@ -75,19 +75,28 @@ func forwardSSHArgs(sshConfig, host string, fwds []portForward, reverse bool) []
 }
 
 // runSSH is a package variable so tests can substitute a fake. It runs ssh in
-// the foreground until it exits. An interrupt or terminate signal ends the
+// the foreground until it exits. An interrupt, terminate, quit or hangup signal ends the
 // tunnel and counts as a normal stop. Ctrl-C reaches ssh through the
 // terminal's process group, but a signal sent to code-vm alone (a script
 // stopping a background forward) does not, so it is relayed explicitly.
 var runSSH = func(ctx context.Context, args []string) error {
 	// Notify rather than ignore: an ignored signal is inherited across exec,
-	// which would leave ssh deaf to Ctrl-C.
+	// which would leave ssh deaf to Ctrl-C. SIGINT is subscribed even when it
+	// was inherited ignored, as it is for a script's background job, so the
+	// script can still stop the forward. SIGHUP is not: an ignored hangup
+	// means nohup, and ssh must inherit it to keep the tunnel the user asked
+	// to keep.
 	sigs := make(chan os.Signal, 2)
-	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	relayed := []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT}
+	if !signal.Ignored(syscall.SIGHUP) {
+		relayed = append(relayed, syscall.SIGHUP)
+	}
+	signal.Notify(sigs, relayed...)
 	defer signal.Stop(sigs)
 
 	cmd := exec.CommandContext(ctx, "ssh", args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	tieToParent(cmd)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start ssh: %w", err)
 	}
