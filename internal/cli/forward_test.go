@@ -3,7 +3,10 @@ package cli
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -271,6 +274,19 @@ func TestForwardRejectsBadArgsBeforeTouchingTheVM(t *testing.T) {
 // does, never reaches ssh through a terminal process group. It must be relayed,
 // or code-vm waits forever on a tunnel that keeps the host port open.
 func TestRunSSHRelaysTerminationAndStopsCleanly(t *testing.T) {
+	// SIGHUP too: a hangup sent to code-vm alone would otherwise end it and
+	// orphan ssh, leaving the tunnel (for --reverse, host access) open.
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT} {
+		t.Run(sig.String(), func(t *testing.T) {
+			if sig == syscall.SIGHUP && signal.Ignored(syscall.SIGHUP) {
+				t.Skip("the test runs under nohup; runSSH rightly leaves an ignored hangup alone")
+			}
+			testRunSSHRelays(t, sig)
+		})
+	}
+}
+
+func testRunSSHRelays(t *testing.T, sig syscall.Signal) {
 	dir := t.TempDir()
 	mark := filepath.Join(dir, "started")
 	script := "#!/bin/sh\ntouch \"$CODE_VM_TEST_MARK\"\nexec sleep 30\n"
@@ -295,7 +311,7 @@ func TestRunSSHRelaysTerminationAndStopsCleanly(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+	if err := syscall.Kill(os.Getpid(), sig); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -305,5 +321,39 @@ func TestRunSSHRelaysTerminationAndStopsCleanly(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("runSSH did not return: the signal was not relayed to ssh")
+	}
+}
+
+// Under nohup, code-vm starts with SIGHUP ignored, and ssh must inherit that:
+// subscribing to SIGHUP would switch it back on, and a closing terminal would
+// then end a tunnel the user asked to keep. It runs in a child process because
+// signal.Reset does not undo signal.Ignore: ignoring SIGHUP here would leak
+// into every later test in this binary.
+func TestRunSSHKeepsAnInheritedIgnoredHangup(t *testing.T) {
+	if os.Getenv("CODE_VM_TEST_NOHUP") == "1" {
+		signal.Ignore(syscall.SIGHUP)
+		if err := runSSH(context.Background(), nil); err != nil {
+			fmt.Fprintf(os.Stderr, "runSSH = %v, want ssh to ignore the hangup and exit 0\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
+	dir := t.TempDir()
+	survived := filepath.Join(dir, "survived")
+	script := "#!/bin/sh\nkill -HUP $$\ntouch \"$CODE_VM_TEST_MARK\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(os.Args[0], "-test.run=^TestRunSSHKeepsAnInheritedIgnoredHangup$")
+	child.Env = append(os.Environ(),
+		"CODE_VM_TEST_NOHUP=1",
+		"CODE_VM_TEST_MARK="+survived,
+		"PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if out, err := child.CombinedOutput(); err != nil {
+		t.Errorf("child: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(survived); err != nil {
+		t.Error("ssh did not survive a hangup that code-vm was started ignoring")
 	}
 }
