@@ -32,18 +32,11 @@
       "Bash(ruff *)",
       "Bash(tail *)",
       "Bash(wc *)",
-      "Edit(/workspace/**)",
       "Glob(*)",
       "Grep(*)",
-      "Read(*)",
-      "Write(/workspace/**)"
+      "Read(*)"
     ],
     "deny": [
-      "Read(/run/secrets/*)",
-      "Read(/proc/*)",
-      "Read(/etc/shadow)",
-      "Bash(cat /proc/*)",
-      "Edit(/etc/*)",
       "Edit(.git/**)",
       "Bash(sudo *)",
       "Bash(nc *)",
@@ -51,25 +44,12 @@
       "Bash(netcat *)",
       "Bash(ssh *)",
       "Bash(scp *)",
-      "Bash(rsync *)",
-      "Bash(git remote *)",
       "Bash(iptables *)",
-      "Bash(kill *)",
-      "Bash(killall *)",
-      "Bash(pkill *)",
-      "Bash(env)",
-      "Bash(printenv *)",
-      "Bash(export *)",
-      "Bash(chmod 777 *)",
-      "Bash(dd *)",
       "Bash(chmod *settings*)",
       "Bash(chown *settings*)",
-      "Edit(/home/devuser/.claude/*)",
-      "Write(/home/devuser/.claude/*)",
-      "Bash(pip install *)",
-      "Bash(npm install *)",
-      "Bash(npm exec *)",
-      "Bash(npx *)"
+      "Bash(git remote add *)",
+      "Bash(git remote set-url *)",
+      "Bash(git remote rename *)"
     ]
   },
   "hooks": {
