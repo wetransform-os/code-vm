@@ -307,6 +307,10 @@ Things to know:
   `curl --noproxy api.example.com --resolve api.example.com:8443:127.0.0.1 https://api.example.com:8443/`.
   Other proxy-aware clients need the name added to `no_proxy`.
 - Docker containers in the VM cannot reach it: their `localhost` is their own.
+- On macOS, the tunnel can outlive code-vm: if code-vm is killed with
+  `kill -9` or crashes, the ssh process it started keeps the guest port open
+  to the host service. Find it with `pgrep -lf 'ssh.*-R 127.0.0.1:'` and stop
+  it with `kill`. On Linux, ssh stops together with code-vm.
 
 ### Using the sandbox from Orca
 
