@@ -50,7 +50,14 @@ func parseForward(spec string) (portForward, error) {
 // the tunnel opens its own connection; then the listener lives in this ssh
 // process and closes with it. ExitOnForwardFailure turns a host port already
 // in use into an error instead of a tunnel that silently forwards nothing.
-func forwardSSHArgs(sshConfig, host string, fwds []portForward) []string {
+//
+// With reverse set the direction flips: ssh -R listens on the guest's
+// loopback, so only processes inside the VM reach it, and connects to the
+// host's loopback. The host end is fixed to 127.0.0.1 so the tunnel can never
+// make the host a proxy to other addresses around the guest's egress
+// allowlist; the guest firewall is left untouched, since guest loopback
+// traffic is already allowed.
+func forwardSSHArgs(sshConfig, host string, fwds []portForward, reverse bool) []string {
 	args := []string{
 		"-F", sshConfig, "-N",
 		"-o", "ControlMaster=no",
@@ -58,25 +65,38 @@ func forwardSSHArgs(sshConfig, host string, fwds []portForward) []string {
 		"-o", "ExitOnForwardFailure=yes",
 	}
 	for _, f := range fwds {
-		args = append(args, "-L", fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", f.Host, f.Guest))
+		if reverse {
+			args = append(args, "-R", fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", f.Guest, f.Host))
+		} else {
+			args = append(args, "-L", fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", f.Host, f.Guest))
+		}
 	}
 	return append(args, host)
 }
 
 // runSSH is a package variable so tests can substitute a fake. It runs ssh in
-// the foreground until it exits. An interrupt or terminate signal ends the
+// the foreground until it exits. An interrupt, terminate, quit or hangup signal ends the
 // tunnel and counts as a normal stop. Ctrl-C reaches ssh through the
 // terminal's process group, but a signal sent to code-vm alone (a script
 // stopping a background forward) does not, so it is relayed explicitly.
 var runSSH = func(ctx context.Context, args []string) error {
 	// Notify rather than ignore: an ignored signal is inherited across exec,
-	// which would leave ssh deaf to Ctrl-C.
+	// which would leave ssh deaf to Ctrl-C. SIGINT is subscribed even when it
+	// was inherited ignored, as it is for a script's background job, so the
+	// script can still stop the forward. SIGHUP is not: an ignored hangup
+	// means nohup, and ssh must inherit it to keep the tunnel the user asked
+	// to keep.
 	sigs := make(chan os.Signal, 2)
-	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	relayed := []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT}
+	if !signal.Ignored(syscall.SIGHUP) {
+		relayed = append(relayed, syscall.SIGHUP)
+	}
+	signal.Notify(sigs, relayed...)
 	defer signal.Stop(sigs)
 
 	cmd := exec.CommandContext(ctx, "ssh", args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	tieToParent(cmd)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start ssh: %w", err)
 	}
@@ -104,7 +124,9 @@ var runSSH = func(ctx context.Context, args []string) error {
 	return err
 }
 
-func parseForwards(specs []string) ([]portForward, error) {
+// parseForwards parses every spec and rejects a repeated listening port: the
+// host port for a forward, the guest port for a reverse forward.
+func parseForwards(specs []string, reverse bool) ([]portForward, error) {
 	fwds := make([]portForward, 0, len(specs))
 	seen := map[int]bool{}
 	for _, spec := range specs {
@@ -112,26 +134,37 @@ func parseForwards(specs []string) ([]portForward, error) {
 		if err != nil {
 			return nil, err
 		}
-		if seen[f.Host] {
-			return nil, fmt.Errorf("host port %d is forwarded more than once", f.Host)
+		side, port := "host", f.Host
+		if reverse {
+			side, port = "guest", f.Guest
 		}
-		seen[f.Host] = true
+		if seen[port] {
+			return nil, fmt.Errorf("%s port %d is forwarded more than once", side, port)
+		}
+		seen[port] = true
 		fwds = append(fwds, f)
 	}
 	return fwds, nil
 }
 
 func newForwardCmd() *cobra.Command {
-	return &cobra.Command{
+	var reverse bool
+	cmd := &cobra.Command{
 		Use:   "forward PORT|HOST_PORT:GUEST_PORT...",
 		Short: "Forward guest ports to localhost on the host until Ctrl-C",
 		Long: "Forward guest ports to the host's loopback interface, so a server\n" +
 			"running in the VM opens in a host browser. PORT forwards the same\n" +
 			"port number; HOST_PORT:GUEST_PORT maps a different one. The forward\n" +
-			"lasts until Ctrl-C and is never reachable from other machines.",
+			"lasts until Ctrl-C and is never reachable from other machines.\n\n" +
+			"With --reverse the direction flips: host ports on 127.0.0.1 appear\n" +
+			"on the guest's 127.0.0.1 (IPv4 only, so call it by that address,\n" +
+			"not localhost), for every process in the VM including the agent,\n" +
+			"until Ctrl-C. Use it to let the agent call a service running on the\n" +
+			"host, or a port-forward the host holds to a remote API. The spec\n" +
+			"order stays HOST_PORT:GUEST_PORT.",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			fwds, err := parseForwards(args)
+			fwds, err := parseForwards(args, reverse)
 			if err != nil {
 				return err
 			}
@@ -144,6 +177,9 @@ func newForwardCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if status != "Running" && reverse {
+				return fmt.Errorf("instance %s is not running; start it with `code-vm start` first", c.Instance)
+			}
 			if status != "Running" {
 				return fmt.Errorf("instance %s is not running; start it with `code-vm start` and the server inside it first", c.Instance)
 			}
@@ -153,10 +189,19 @@ func newForwardCmd() *cobra.Command {
 			}
 			out := cmd.OutOrStdout()
 			for _, f := range fwds {
-				fmt.Fprintf(out, "http://localhost:%d -> guest port %d\n", f.Host, f.Guest)
+				if reverse {
+					// 127.0.0.1, not localhost: the guest listener is IPv4 only,
+					// and a client that tries ::1 first for localhost could reach
+					// a guest service on [::1] at the same port instead.
+					fmt.Fprintf(out, "guest 127.0.0.1:%d -> host 127.0.0.1:%d\n", f.Guest, f.Host)
+				} else {
+					fmt.Fprintf(out, "http://localhost:%d -> guest port %d\n", f.Host, f.Guest)
+				}
 			}
 			fmt.Fprintln(out, "Press Ctrl-C to stop forwarding.")
-			return runSSH(cmd.Context(), forwardSSHArgs(sshConfig, cl.SSHHost(), fwds))
+			return runSSH(cmd.Context(), forwardSSHArgs(sshConfig, cl.SSHHost(), fwds, reverse))
 		},
 	}
+	cmd.Flags().BoolVar(&reverse, "reverse", false, "make host ports reachable on the guest's 127.0.0.1 instead")
+	return cmd
 }
